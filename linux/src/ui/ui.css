@@ -35,7 +35,7 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 
 .tab {
   position: relative; display: flex; align-items: center; gap: 8px;
-  width: 220px; min-width: 44px; flex: 0 1 220px;
+  width: 220px; min-width: 34px; flex: 0 1 220px;
   padding: 0 6px 0 12px; height: 32px; border-radius: 9px 9px 0 0;
   /* Contents never spill under the next tab (that used to hide close buttons). */
   overflow: hidden; container-type: inline-size; container-name: tab;

@@ -252,6 +252,7 @@ function updateFolderEl(el, g) {
 }
 
 // ------------------------------------------------------------------- render
+let scrolledFor = null;
 function renderTabs() {
   const motion = motionOn() && !firstRender;
   const before = new Map();
@@ -392,7 +393,16 @@ function renderNav() {
   shield.title = tip;
 }
 
-function render() { renderTabs(); renderNav(); }
+function render() {
+  renderTabs();
+  renderNav();
+  // Too many tabs to fit: keep the one you switched to in view.
+  if (state.activeId !== scrolledFor) {
+    scrolledFor = state.activeId;
+    const el = els.get(`t${state.activeId}`);
+    if (el && tabsEl.scrollWidth > tabsEl.clientWidth) el.scrollIntoView({ inline: 'nearest', block: 'nearest', behavior: motionOn() ? 'smooth' : 'auto' });
+  }
+}
 
 goat.on('state', (s) => { state = s; render(); });
 goat.on('rename-group', (gid) => { renaming = gid; render(); });

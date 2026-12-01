@@ -18,6 +18,8 @@ use crate::anim;
 use crate::{now, App, Cmd, DlState, Popup, TabKind, INTERNAL_BASE};
 
 pub const DL_H: f32 = 48.0;
+/// Narrowest a tab gets (icon only) before the strip scrolls.
+pub const TAB_MIN_W: f32 = 34.0;
 pub const STRIP_H: f32 = 38.0;
 pub const NAV_H: f32 = 44.0;
 pub const BM_H: f32 = 32.0;
@@ -443,19 +445,67 @@ impl App {
         let controls = Rect::from_min_max(pos2(strip.right() - CONTROLS_W, strip.top()), strip.right_bottom());
         let n = self.tabs.len().max(1) as f32;
         let avail = (strip.width() - 8.0 - CONTROLS_W - 40.0 - 30.0).max(44.0);
-        let tab_w = (avail / n - 2.0).clamp(44.0, 220.0);
-        let mut x = strip.left() + 8.0;
-        let p = ui.painter().with_clip_rect(Rect::from_min_max(strip.min, pos2(controls.left(), strip.bottom())));
+        // Tabs shrink down to just their icon; past that the strip scrolls (mouse wheel), always
+        // keeping the tab you're on in view.
+        let tab_w = (avail / n - 2.0).clamp(TAB_MIN_W, 220.0);
+        let total = n * (tab_w + 2.0);
+        let overflow = (total - avail).max(0.0);
+        let tabs_area = Rect::from_min_max(pos2(strip.left() + 2.0, strip.top()), pos2((strip.left() + 8.0 + avail).min(controls.left()), strip.bottom()));
+        if overflow > 0.0 {
+            let active_id = self.tabs.get(self.active).map(|t| t.id);
+            if active_id != self.tab_scroll_for {
+                self.tab_scroll_for = active_id;
+                let l = self.active as f32 * (tab_w + 2.0);
+                if l < self.tab_scroll {
+                    self.tab_scroll = l;
+                } else if l + tab_w > self.tab_scroll + avail {
+                    self.tab_scroll = l + tab_w - avail;
+                }
+            }
+            if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| tabs_area.contains(p)) {
+                let d = ctx.input(|i| i.smooth_scroll_delta);
+                let d = if d.x.abs() > d.y.abs() { d.x } else { d.y };
+                if d != 0.0 {
+                    self.tab_scroll -= d;
+                }
+            }
+            self.tab_scroll = self.tab_scroll.clamp(0.0, overflow);
+        } else {
+            self.tab_scroll = 0.0;
+        }
+        let scroll = anim::tween(&ctx, Id::new("tab-scroll"), self.tab_scroll, 0.22, anim::out_cubic);
+        let mut x = strip.left() + 8.0 - scroll;
+        let p = ui.painter().with_clip_rect(tabs_area);
+        // Faded edges show there are more tabs that way (drawn over the tabs, below).
+        let mut fades: Vec<egui::Mesh> = Vec::new();
+        if overflow > 0.0 {
+            let bg = pal.bg;
+            for (left, show) in [(true, scroll > 1.0), (false, scroll < overflow - 1.0)] {
+                if show {
+                    let w = 18.0;
+                    let r = if left { Rect::from_min_size(tabs_area.left_top(), vec2(w, tabs_area.height())) } else { Rect::from_min_size(pos2(tabs_area.right() - w, tabs_area.top()), vec2(w, tabs_area.height())) };
+                    let (a, b) = if left { (bg, alpha(bg, 0.0)) } else { (alpha(bg, 0.0), bg) };
+                    let mut mesh = egui::Mesh::default();
+                    mesh.colored_vertex(r.left_top(), a);
+                    mesh.colored_vertex(r.right_top(), b);
+                    mesh.colored_vertex(r.right_bottom(), b);
+                    mesh.colored_vertex(r.left_bottom(), a);
+                    mesh.add_triangle(0, 1, 2);
+                    mesh.add_triangle(0, 2, 3);
+                    fades.push(mesh);
+                }
+            }
+        }
 
         // The active-tab highlight slides from tab to tab.
         if let Some(t) = self.tabs.get(self.active) {
-            let target_x = strip.left() + 8.0 + self.active as f32 * (tab_w + 2.0);
+            let target_x = strip.left() + 8.0 - scroll + self.active as f32 * (tab_w + 2.0);
             let mut hx = anim::tween(&ctx, Id::new("active-x"), target_x, 0.34, anim::spring);
             // Dragging the active tab: the highlight goes with it.
             if let (Some((did, grab, _)), Some(p)) = (self.tab_drag, ctx.input(|i| i.pointer.interact_pos())) {
                 if did == t.id {
                     let min_x = strip.left() + 8.0;
-                    let max_x = (controls.left() - 40.0 - tab_w).max(min_x);
+                    let max_x = (tabs_area.right() - tab_w).max(min_x);
                     hx = (p.x - grab).clamp(min_x, max_x);
                     anim::set(&ctx, Id::new("active-x"), hx);
                 }
@@ -489,7 +539,7 @@ impl App {
             let active = i == self.active;
             // Clickable right up to the top edge of the window (like the window buttons), so a
             // maximised window's tabs work with the mouse slammed against the top of the screen.
-            let hit = Rect::from_min_max(pos2(rect.left(), strip.top()), rect.max);
+            let hit = Rect::from_min_max(pos2(rect.left(), strip.top()), rect.max).intersect(tabs_area);
             let resp = ui.interact(hit, tid, Sense::click_and_drag());
             // Drag to reorder; drag out of the strip to move it to another window.
             if resp.drag_started() {
@@ -503,10 +553,11 @@ impl App {
                 if did == id {
                     if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
                         let min_x = strip.left() + 8.0;
-                        let max_x = (controls.left() - 40.0 - aw).max(min_x);
+                        let max_x = (tabs_area.right() - aw).max(min_x);
                         ax = (p.x - grab).clamp(min_x, max_x);
                         anim::set(&ctx, tid.with("x"), ax);
-                        let slot = ((ax - min_x + (tab_w + 2.0) / 2.0) / (tab_w + 2.0)).floor().max(0.0) as usize;
+                        // (Counted along the whole strip, scrolled part included.)
+                        let slot = ((ax - min_x + scroll + (tab_w + 2.0) / 2.0) / (tab_w + 2.0)).floor().max(0.0) as usize;
                         if slot != i {
                             cmds.push(Cmd::MoveTab(id, slot));
                         }
@@ -532,7 +583,8 @@ impl App {
             let narrow = aw < 66.0;
             // Geometric hover (egui stops reporting hover on other widgets while a button is held).
             let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| hit.contains(p));
-            let show_close = active || (over && aw > 96.0) || (narrow && over);
+            // Tabs shrunk to just their icon keep the icon; the × shows when you hover them.
+            let show_close = (active && (aw >= 48.0 || over)) || (over && aw > 96.0) || (narrow && over);
             let close = ui.interact(close_rect, tid.with("x"), Sense::click());
             let hovered = over;
             // The × works on any tab without switching to it first. Decided by where the
@@ -607,6 +659,9 @@ impl App {
                 }
             }
         }
+        for m in fades {
+            p.add(egui::Shape::mesh(m));
+        }
         // Recently closed tabs fade out where they were.
         self.ghosts.retain(|g| t_now - g.born < 0.2);
         for g in &self.ghosts {
@@ -619,7 +674,8 @@ impl App {
         }
 
         // New-tab button (full strip height for easy clicking).
-        let nt = Rect::from_min_size(pos2(x, strip.top()), vec2(40.0, STRIP_H));
+        let nt = Rect::from_min_size(pos2(x.min(tabs_area.right()), strip.top()), vec2(40.0, STRIP_H));
+        let p = ui.painter().with_clip_rect(Rect::from_min_max(strip.min, pos2(controls.left(), strip.bottom())));
         let r = ui.interact(nt, Id::new("newtab"), Sense::click());
         let h = crate::anim::hover(&ctx, Id::new("newtab-h"), r.hovered(), 0.2);
         let circle = Rect::from_min_size(pos2(nt.center().x - 15.0, nt.bottom() - 33.0), Vec2::splat(30.0));
@@ -686,7 +742,7 @@ impl App {
         }
         // Site dot: letter, spinner, or the private / Tor mark.
         let dot = if narrow { Rect::from_center_size(r.center(), Vec2::splat(16.0)) } else { Rect::from_min_size(pos2(r.left() + 12.0, r.center().y - 8.0), Vec2::splat(16.0)) };
-        let hide_dot = narrow && (active || hovered);
+        let hide_dot = narrow && show_close;
         if !hide_dot {
             if loading {
                 tp.circle_stroke(dot.center(), 6.0, Stroke::new(2.0, pal.line));

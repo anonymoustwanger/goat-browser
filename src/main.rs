@@ -454,6 +454,9 @@ pub struct App {
     /// The download bar along the bottom: its downloads, and whether it's showing.
     pub dl_items: Vec<DlItem>,
     pub dl_bar: bool,
+    /// How far the tab strip is scrolled (too many tabs to fit), and the tab it last kept in view.
+    pub tab_scroll: f32,
+    pub tab_scroll_for: Option<u32>,
     /// Site icons loaded for the bookmarks bar (host → picture, None = there isn't one).
     pub site_icons: std::cell::RefCell<std::collections::HashMap<String, Option<egui::TextureHandle>>>,
     /// A pop-up that is animating closed: (popup, anchor, start time).
@@ -732,6 +735,8 @@ fn main() -> eframe::Result<()> {
                 opaque_done: false,
                 dl_items: Vec::new(),
                 dl_bar: false,
+                tab_scroll: 0.0,
+                tab_scroll_for: None,
                 site_icons: Default::default(),
                 popup_closing: None,
                 popup_closed_at: None,
