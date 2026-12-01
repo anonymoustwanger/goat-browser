@@ -198,6 +198,7 @@ pub fn confirm(p: &Pending) -> Result<String, String> {
     let dest = ext_dir().join(&p.id);
     let _ = std::fs::remove_dir_all(&dest);
     std::fs::rename(&p.tmp, &dest).map_err(|e| e.to_string())?;
+    list_changed();
     Ok(info(&dest).map(|i| i.name).unwrap_or_else(|| p.id.clone()))
 }
 
@@ -270,7 +271,9 @@ pub fn remove(folder: &str) -> Result<(), String> {
     if folder.is_empty() || folder.contains(['/', '\\']) || folder.starts_with('.') {
         return Err("bad folder".into());
     }
-    std::fs::remove_dir_all(ext_dir().join(folder)).map_err(|e| e.to_string())
+    let r = std::fs::remove_dir_all(ext_dir().join(folder)).map_err(|e| e.to_string());
+    list_changed();
+    r
 }
 
 #[derive(Clone, Debug)]
@@ -345,7 +348,39 @@ fn info(dir: &std::path::Path) -> Option<ExtInfo> {
     })
 }
 
+static LIST_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<ExtInfo>)>> = std::sync::Mutex::new(None);
+static LIST_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Installed extensions. Reading them means opening every extension's folder and manifest,
+/// and this is asked for while drawing the toolbar, so it's cached: a fresh copy is read in the
+/// background at most every few seconds (straight away after an install or removal).
 pub fn list() -> Vec<ExtInfo> {
+    use std::sync::atomic::Ordering;
+    {
+        let c = LIST_CACHE.lock().unwrap();
+        if let Some((at, v)) = c.as_ref() {
+            if at.elapsed() > std::time::Duration::from_secs(5) && !LIST_REFRESHING.swap(true, Ordering::SeqCst) {
+                std::thread::spawn(|| {
+                    let v = scan();
+                    *LIST_CACHE.lock().unwrap() = Some((std::time::Instant::now(), v));
+                    LIST_REFRESHING.store(false, Ordering::SeqCst);
+                });
+            }
+            return v.clone();
+        }
+    }
+    let v = scan();
+    *LIST_CACHE.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
+    v
+}
+
+/// Read the folder again now (after installing or removing an extension).
+pub fn list_changed() {
+    let v = scan();
+    *LIST_CACHE.lock().unwrap() = Some((std::time::Instant::now(), v));
+}
+
+fn scan() -> Vec<ExtInfo> {
     let mut out: Vec<ExtInfo> = std::fs::read_dir(ext_dir())
         .map(|rd| {
             rd.flatten()
