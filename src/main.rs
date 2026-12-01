@@ -1840,7 +1840,9 @@ impl App {
                 let app = Some(scheme.clone());
                 crashlog::debug(format!("app link {scheme}: from {site:.80}, app {app:?}"));
                 match app {
-                    None => self.toast(format!("No app on this PC opens “{scheme}:” links")),
+                    // Sites often try an app link just to see whether the app is installed
+                    // (claude.ai, zoom, …): like other browsers, say nothing when it isn't.
+                    None => {}
                     Some(_) if !site.is_empty() && self.settings().app_links_allowed.contains(&format!("{site}|{scheme}")) => {
                         let _ = open::that_detached(&url);
                     }

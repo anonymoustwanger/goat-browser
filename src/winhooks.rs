@@ -308,6 +308,24 @@ pub fn watch_external_links(webview: &wry::WebView, ask: impl Fn(String, String)
 
 /// The app Windows opens a link type with (e.g. "Roblox"), or None if no app handles it.
 pub fn scheme_app_name(scheme: &str) -> Option<String> {
+    // Windows' own lookup first: it also knows Store/packaged apps (e.g. Claude's claude: links),
+    // which have no entry in the classic registry place checked below.
+    unsafe {
+        use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_FRIENDLYAPPNAME, ASSOCSTR_EXECUTABLE, ASSOCSTR_APPID};
+        let s = HSTRING::from(scheme);
+        let ask = |what| -> Option<String> {
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            AssocQueryStringW(ASSOCF_IS_PROTOCOL | ASSOCF_INIT_IGNOREUNKNOWN, what, &s, None, Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut len).ok().ok()?;
+            let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let v = String::from_utf16_lossy(&buf[..n]);
+            (!v.trim().is_empty()).then_some(v)
+        };
+        if ask(ASSOCSTR_EXECUTABLE).is_some() || ask(ASSOCSTR_APPID).is_some() {
+            let name = ask(ASSOCSTR_FRIENDLYAPPNAME).unwrap_or_else(|| scheme.to_string());
+            return Some(name.trim_end_matches(".exe").to_string());
+        }
+    }
     use windows::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
     let read = |key: &str, value: Option<&str>| -> Option<String> {
         let mut buf = [0u16; 512];
