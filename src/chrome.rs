@@ -1086,8 +1086,9 @@ impl App {
             p.text(b.center(), Align2::CENTER_CENTER, label, bold(11.0), pal.text);
             x += w + 4.0;
         }
-        // Security indicator.
+        // Security indicator: click it for the site's connection and permissions.
         if !focused {
+            let start = x;
             if url.starts_with("https://") {
                 icons::draw(&p, Rect::from_min_size(pos2(x, cy - 6.5), Vec2::splat(13.0)), icons::LOCK, pal.accent, 1.6);
                 x += 13.0 + 8.0;
@@ -1095,6 +1096,28 @@ impl App {
                 icons::draw(&p, Rect::from_min_size(pos2(x, cy - 6.5), Vec2::splat(13.0)), icons::WARN, pal.warn, 1.6);
                 let r = p.text(pos2(x + 17.0, cy), Align2::LEFT_CENTER, "Not secure", font(11.0), pal.warn);
                 x = r.right() + 8.0;
+            }
+            if x > start {
+                let hit = Rect::from_min_max(pos2(start - 6.0, cy - 12.0), pos2(x - 3.0, cy + 12.0));
+                let r = ui.interact(hit, Id::new("site-info-btn"), Sense::click()).on_hover_text("Site information and permissions");
+                let h = anim::hover(&ctx, Id::new("site-info-h"), r.hovered(), 0.12);
+                if h > 0.01 {
+                    p.rect_filled(hit, 7, alpha(pal.bg3, 0.8 * h));
+                    // (Redrawn on top of the hover fill.)
+                    if url.starts_with("https://") {
+                        icons::draw(&p, Rect::from_min_size(pos2(start, cy - 6.5), Vec2::splat(13.0)), icons::LOCK, pal.accent, 1.6);
+                    } else {
+                        icons::draw(&p, Rect::from_min_size(pos2(start, cy - 6.5), Vec2::splat(13.0)), icons::WARN, pal.warn, 1.6);
+                        p.text(pos2(start + 17.0, cy), Align2::LEFT_CENTER, "Not secure", font(11.0), pal.warn);
+                    }
+                }
+                if r.clicked() {
+                    if matches!(self.popup, Some((Popup::SiteInfo, _))) {
+                        self.popup = None;
+                    } else {
+                        cmds.push(Cmd::SiteInfo(to_screen(&ctx, pos2(hit.left(), self.addr_rect.bottom() + 6.0))));
+                    }
+                }
             }
         }
 

@@ -94,6 +94,7 @@ pub enum Ev {
     DownloadStarted(String, String),
     DownloadDone(String, Option<String>, bool),
     Dl(DlEvent),
+    PermAsk(u32, PermAsk),
     Blocked(u32),
     Notice(Notice),
 }
@@ -131,6 +132,22 @@ pub enum ContentMsg {
     },
 }
 
+/// A site asking for a permission (camera, location, …) with no saved choice.
+#[derive(Debug, Clone)]
+pub struct PermAsk {
+    pub id: u64,
+    pub origin: String,
+    pub kind: &'static str,
+}
+
+/// The permission prompt waiting to be answered: one site in one tab, maybe several things
+/// (camera + microphone come as two requests and are asked together).
+pub struct PendingPerm {
+    pub tab: u32,
+    pub origin: String,
+    pub asks: Vec<(u64, &'static str)>,
+}
+
 /// A download as the download bar shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DlState {
@@ -164,6 +181,14 @@ pub struct DlItem {
 /// Everything the UI can ask for. Drawing code pushes these; `App::run` carries them out.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
+    /// The permission prompt: Some(allow) remembered for the site, None = closed (blocked once).
+    PermAnswer(Option<bool>),
+    /// Site info pop-up: set (or reset to the default, None) one permission for a site.
+    SitePerm(String, &'static str, Option<bool>),
+    /// Site info pop-up: forget every permission choice for a site.
+    SitePermsReset(String),
+    /// Open the site info pop-up for the current page (at this screen point).
+    SiteInfo(egui::Pos2),
     /// A download bar button: "cancel", "pause", "resume", "open", "folder", "remove".
     Download(u64, &'static str),
     /// Hide the download bar (finished downloads leave it).
@@ -308,6 +333,10 @@ pub enum Popup {
     Volume,
     /// Right-click menu for a page (links, images, text).
     PageMenu,
+    /// "meet.google.com wants to use your camera" — Allow / Block.
+    Permission,
+    /// The site's connection and permissions (click the lock in the address bar).
+    SiteInfo,
 }
 
 pub struct Tab {
@@ -457,6 +486,11 @@ pub struct App {
     /// How far the tab strip is scrolled (too many tabs to fit), and the tab it last kept in view.
     pub tab_scroll: f32,
     last_badge_check: f64,
+    /// Permission prompts waiting, oldest first; whether the first one's prompt has been shown.
+    pub perm_asks: Vec<PendingPerm>,
+    pub perm_shown: bool,
+    /// The site the site info pop-up is about.
+    pub site_info: Option<String>,
     pub tab_scroll_for: Option<u32>,
     /// Site icons loaded for the bookmarks bar (host → picture, None = there isn't one).
     pub site_icons: std::cell::RefCell<std::collections::HashMap<String, Option<egui::TextureHandle>>>,
@@ -738,6 +772,9 @@ fn main() -> eframe::Result<()> {
                 dl_bar: false,
                 tab_scroll: 0.0,
                 last_badge_check: -100.0,
+                perm_asks: Vec::new(),
+                perm_shown: false,
+                site_info: None,
                 tab_scroll_for: None,
                 site_icons: Default::default(),
                 popup_closing: None,
@@ -1314,6 +1351,22 @@ impl App {
                     });
                 }
                 {
+                    let (tx, c, sh) = (tx.clone(), c.clone(), self.sh.clone());
+                    let private = kind != TabKind::Normal;
+                    winhooks::watch_permissions(
+                        &webview,
+                        move |origin, k| {
+                            // Private and Tor tabs never get a remembered "allow".
+                            let d = sh.store.lock().ok()?.perm_decision(origin, k);
+                            if private && d == Some(true) && k != "autoplay" && k != "sensors" { None } else { d }
+                        },
+                        move |a| {
+                            let _ = tx.send(Ev::PermAsk(id, a));
+                            c.request_repaint();
+                        },
+                    );
+                }
+                {
                     let (tx, c) = (tx.clone(), c.clone());
                     winhooks::watch_downloads(&webview, move |e| {
                         let _ = tx.send(Ev::Dl(e));
@@ -1639,6 +1692,61 @@ impl App {
             t.url = url.to_string();
         }
         self.addr_editing = false;
+    }
+
+    /// Show the oldest permission prompt when its tab is the one you're on; a prompt closed
+    /// without an answer blocks just this once (the site can ask again later).
+    fn manage_perm_prompt(&mut self) {
+        // Asks from tabs that are gone: block.
+        let alive: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
+        self.perm_asks.retain(|p| {
+            let keep = alive.contains(&p.tab);
+            if !keep {
+                #[cfg(windows)]
+                for (id, _) in &p.asks {
+                    winhooks::perm_answer(*id, false);
+                }
+            }
+            keep
+        });
+        let Some(first) = self.perm_asks.first() else {
+            self.perm_shown = false;
+            return;
+        };
+        let open = matches!(self.popup, Some((Popup::Permission, _)));
+        let here = self.active_tab().is_some_and(|t| t.id == first.tab);
+        if !here {
+            if open {
+                self.popup = None;
+            }
+            self.perm_shown = false;
+            return;
+        }
+        if open {
+            return;
+        }
+        if self.perm_shown {
+            // Closed without Allow or Block.
+            self.run_cmd_perm_dismiss();
+        } else if self.popup.is_none() {
+            let at = chrome::to_screen(&self.ctx, egui::pos2(self.addr_rect.left() + 2.0, self.addr_rect.bottom() + 6.0));
+            self.popup = Some((Popup::Permission, at));
+            self.popup_had_focus = false;
+            self.popup_born = now(&self.ctx);
+            self.perm_shown = true;
+        }
+    }
+
+    fn run_cmd_perm_dismiss(&mut self) {
+        self.perm_shown = false;
+        if !self.perm_asks.is_empty() {
+            let p = self.perm_asks.remove(0);
+            #[cfg(windows)]
+            for (id, _) in &p.asks {
+                winhooks::perm_answer(*id, false);
+            }
+            let _ = p;
+        }
     }
 
     /// The download bar is used (Windows, setting on).
@@ -2048,6 +2156,14 @@ impl App {
                     }
                 }
             }
+            Ev::PermAsk(tab, a) => {
+                // Camera and microphone arrive as two requests: one prompt asks for both.
+                if let Some(p) = self.perm_asks.iter_mut().find(|p| p.tab == tab && p.origin == a.origin) {
+                    p.asks.push((a.id, a.kind));
+                } else {
+                    self.perm_asks.push(PendingPerm { tab, origin: a.origin, asks: vec![(a.id, a.kind)] });
+                }
+            }
             Ev::Dl(e) => {
                 let t = now(&self.ctx);
                 match e {
@@ -2089,6 +2205,13 @@ impl App {
                 }
             }
             Ev::Notice(n) => match n {
+                Notice::PermChanged(origin, kind, allow) => {
+                    #[cfg(windows)]
+                    if let Some(t) = self.tabs.first() {
+                        winhooks::perm_sync(&t.webview, &origin, kind, allow);
+                    }
+                    let _ = (origin, kind, allow);
+                }
                 Notice::StoreChanged => {
                     #[cfg(windows)]
                     if !self.standby && !self.settings().tear_standby {
@@ -2553,6 +2676,58 @@ impl App {
                     if let Err(e) = self.open_tab(frame, &url, kind_active) { eprintln!("open_tab failed: {e}"); self.toast(format!("Couldn't open tab: {e}")); }
                 } else {
                     self.load_active(&url);
+                }
+            }
+            Cmd::PermAnswer(allow) => {
+                if matches!(self.popup, Some((Popup::Permission, _))) {
+                    self.popup = None;
+                }
+                self.perm_shown = false;
+                if !self.perm_asks.is_empty() {
+                    let p = self.perm_asks.remove(0);
+                    let save = allow.is_some() && self.window_kind == TabKind::Normal;
+                    for (id, kind) in &p.asks {
+                        #[cfg(windows)]
+                        winhooks::perm_answer(*id, allow == Some(true));
+                        let _ = id;
+                        if save {
+                            self.sh.store.lock().unwrap().set_perm(&p.origin, kind, allow);
+                        }
+                    }
+                    crashlog::debug(format!("permission answer {}: {:?} {:?}", p.origin, p.asks.iter().map(|a| a.1).collect::<Vec<_>>(), allow));
+                }
+            }
+            Cmd::SitePerm(origin, kind, allow) => {
+                self.sh.store.lock().unwrap().set_perm(&origin, kind, allow);
+                #[cfg(windows)]
+                if let Some(t) = self.active_tab() {
+                    winhooks::perm_sync(&t.webview, &origin, kind, allow);
+                }
+                self.reload_internal("/settings");
+            }
+            Cmd::SitePermsReset(origin) => {
+                let kinds: Vec<String> = self.settings().site_perms.get(&origin).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+                {
+                    let mut s = self.sh.store.lock().unwrap();
+                    s.data.settings.site_perms.remove(&origin);
+                    s.save();
+                }
+                #[cfg(windows)]
+                if let Some(t) = self.active_tab() {
+                    for k in &kinds {
+                        winhooks::perm_sync(&t.webview, &origin, k, None);
+                    }
+                }
+                let _ = kinds;
+                self.toast("Permissions reset — reload the page to use them");
+                self.reload_internal("/settings");
+            }
+            Cmd::SiteInfo(at) => {
+                if let Some(t) = self.active_tab() {
+                    self.site_info = Some(store::perm_origin(&t.url));
+                    self.popup = Some((Popup::SiteInfo, at));
+                    self.popup_had_focus = false;
+                    self.popup_born = now(&self.ctx);
                 }
             }
             Cmd::Download(id, what) => {
@@ -3404,6 +3579,8 @@ impl eframe::App for App {
         if let Some(t) = ui.ctx().system_theme() {
             self.sh.system_dark.store(t == egui::Theme::Dark, Ordering::Relaxed);
         }
+
+        self.manage_perm_prompt();
 
         // The page menu closed: let the page carry on (nothing picked from the engine's commands).
         if self.page_menu.is_some() && !matches!(self.popup, Some((Popup::PageMenu, _))) {

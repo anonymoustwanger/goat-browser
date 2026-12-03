@@ -53,6 +53,11 @@ pub const PAUSE: Icon = &[Path("M5.5 3.5v9M10.5 3.5v9")];
 pub const PLAY: Icon = &[Path("M5 3.2v9.6L12.6 8z")];
 pub const FOLDER: Icon = &[Path("M2 4.5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z")];
 pub const CHECK: Icon = &[Path("m3.5 8.5 3 3 6-7")];
+pub const CAMERA: Icon = &[Rect(1.5, 4.5, 9.0, 7.5, 1.5), Path("M10.5 7.2 14.5 5v6l-4-2.2")];
+pub const MIC: Icon = &[Rect(5.5, 1.5, 5.0, 8.0, 2.5), Path("M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.5")];
+pub const PINPOINT: Icon = &[Path("M8 14.5s4.5-4.3 4.5-8a4.5 4.5 0 0 0-9 0c0 3.7 4.5 8 4.5 8z"), Circle(8.0, 6.5, 1.6)];
+pub const BELL: Icon = &[Path("M4 11.5V7a4 4 0 0 1 8 0v4.5l1.2 1.2H2.8zM6.6 14a1.5 1.5 0 0 0 2.8 0")];
+pub const TUNE: Icon = &[Path("M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6"), Circle(10.0, 4.5, 1.5), Circle(6.0, 11.5, 1.5)];
 pub const GLOBE: Icon = &[Circle(8.0, 8.0, 6.0), Path("M2 8h12M8 2c1.8 1.7 2.6 3.7 2.6 6S9.8 12.3 8 14C6.2 12.3 5.4 10.3 5.4 8S6.2 3.7 8 2z")];
 // Window buttons (10×10 glyphs in a 16 box).
 pub const WIN_MIN: Icon = &[Path("M3 8.5h10")];

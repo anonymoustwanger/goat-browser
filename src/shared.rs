@@ -11,6 +11,8 @@ use crate::tor::Tor;
 #[derive(Debug)]
 pub enum Notice {
     StoreChanged,
+    /// A site permission changed on the settings page (the web engine is told too).
+    PermChanged(String, &'static str, Option<bool>),
     ClearBrowsingData,
     OpenTorTab,
     OpenPrivateTab,

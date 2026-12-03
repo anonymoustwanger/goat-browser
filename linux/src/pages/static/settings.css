@@ -227,3 +227,11 @@ em.restart { font-style: normal; color: var(--warn); font-weight: 600; }
 .cookieform .checks span { display: inline-flex; align-items: center; gap: 6px; }
 .cookieform .formactions { display: flex; align-items: center; gap: 8px; padding-top: 4px; }
 td.rowbtns { white-space: nowrap; text-align: right; }
+
+.permsite { padding: 10px 0; border-top: 1px solid var(--line); }
+.permsite:first-child { border-top: 0; }
+.permhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.permsite .chips { margin: 8px 0 0; }
+.chips li.allow { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.chips li.block { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
+button.small { padding: 4px 10px; font-size: 12px; }

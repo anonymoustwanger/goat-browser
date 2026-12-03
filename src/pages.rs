@@ -389,6 +389,33 @@ fn api_call(sh: &Arc<Shared>, api: &str, body: &[u8]) -> Resp {
         }
     }
     match api {
+        "perms/default" => {
+            if crate::store::PERMS.iter().any(|p| p.0 == b.title) && ["ask", "allow", "block"].contains(&b.range.as_str()) {
+                s.data.settings.perm_defaults.insert(b.title.clone(), b.range.clone());
+                s.save();
+            }
+            return ok();
+        }
+        "perms/set" => {
+            if let Some(k) = crate::store::PERMS.iter().find(|p| p.0 == b.title).map(|p| p.0) {
+                let v = match b.range.as_str() { "allow" => Some(true), "block" => Some(false), _ => None };
+                s.set_perm(&b.url, k, v);
+                drop(s);
+                notify(Notice::PermChanged(b.url.clone(), k, v));
+            }
+            return ok();
+        }
+        "perms/clear" => {
+            let kinds: Vec<String> = s.data.settings.site_perms.remove(&b.url).map(|m| m.into_keys().collect()).unwrap_or_default();
+            s.save();
+            drop(s);
+            for k in kinds {
+                if let Some(k) = crate::store::PERMS.iter().find(|p| p.0 == k).map(|p| p.0) {
+                    notify(Notice::PermChanged(b.url.clone(), k, None));
+                }
+            }
+            return ok();
+        }
         "adblock/allow_add" => {
             let h = host_of(if b.url.contains("://") { b.url.trim().to_string() } else { format!("https://{}", b.url.trim()) }.as_str());
             let h = h.trim_start_matches("www.").to_string();
@@ -1135,6 +1162,49 @@ fn settings(s: &Store, look: &Look, sh: &Shared) -> Resp {
             ab.last_updated().map(fmt_ago).unwrap_or_else(|| "— downloading".into())
         )
     };
+    // Site permissions: defaults, then each site's choices.
+    let perm_defaults: String = crate::store::PERMS
+        .iter()
+        .map(|(k, label, def)| {
+            let cur = st.perm_defaults.get(*k).map(|v| v.as_str()).unwrap_or(def);
+            let opt = |v: &str, l: &str| format!("<option value=\"{v}\"{}>{l}</option>", if cur == v { " selected" } else { "" });
+            format!(
+                "<label class=\"row\"><span><b>{}</b><small>{}</small></span><select data-perm-default=\"{k}\">{}{}{}</select></label>",
+                esc(crate::store::perm_label(k)),
+                esc(label),
+                opt("ask", "Ask"),
+                opt("allow", "Allow"),
+                opt("block", "Block")
+            )
+        })
+        .collect();
+    let perm_sites: String = if st.site_perms.is_empty() {
+        "<p class=\"muted\">No choices saved yet.</p>".into()
+    } else {
+        st.site_perms
+            .iter()
+            .map(|(origin, m)| {
+                let host = origin.split("://").nth(1).unwrap_or(origin);
+                let chips: String = m
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "<li class=\"{v}\">{}: {}<button class=\"x\" title=\"Forget\" data-perm-forget=\"{}\" data-kind=\"{}\">×</button></li>",
+                            esc(crate::store::perm_label(k)),
+                            if v == "allow" { "Allowed" } else { "Blocked" },
+                            esc(origin),
+                            esc(k)
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<div class=\"permsite\"><div class=\"permhead\"><b>{}</b><button class=\"danger small\" data-perm-clear=\"{}\">Reset</button></div><ul class=\"chips\">{chips}</ul></div>",
+                    esc(host),
+                    esc(origin)
+                )
+            })
+            .collect()
+    };
     let chips: String = if st.adblock_allow.is_empty() {
         "<li class=\"empty\">No sites yet.</li>".into()
     } else {
@@ -1196,6 +1266,7 @@ fn settings(s: &Store, look: &Look, sh: &Shared) -> Resp {
   <a href="#privacy">Privacy</a>
   <a href="#adblock">Ad blocker</a>
   <a href="#cookies">Cookies</a>
+  <a href="#permissions">Site permissions</a>
   <a href="#extensions">Extensions</a>
   <a href="#performance">Performance</a>
   <a href="#tor">Tor</a>
@@ -1452,6 +1523,19 @@ fn settings(s: &Store, look: &Look, sh: &Shared) -> Resp {
     </div>
   </section>
 
+  <section id="permissions">
+    <h2>Site permissions</h2>
+    <div class="card">
+      <p class="hint">What happens when a site asks for something it has no choice saved for. You can also click the lock in the address bar on any site.</p>
+      PERM_DEFAULTS
+    </div>
+    <h3>Sites</h3>
+    <div class="card">
+      <p class="hint">Choices you've made for each site.</p>
+      <div id="permsites">PERM_SITES</div>
+    </div>
+  </section>
+
   <section id="extensions">
     <h2>Extensions</h2>
     <div class="card">
@@ -1630,6 +1714,21 @@ document.querySelectorAll('.profile').forEach(b => b.addEventListener('click', a
   if (await api('privacy/profile', {title: b.dataset.id})) { restartNote('profile'); setTimeout(() => location.reload(), 300); }
 }));
 // Save a single setting; theme/gradients/animations reload the page to restyle it.
+document.addEventListener('change', async (e) => {
+  const sel = e.target.closest('[data-perm-default]');
+  if (sel) await api('perms/default', {title: sel.dataset.permDefault, range: sel.value});
+});
+document.addEventListener('click', async (e) => {
+  const f = e.target.closest('[data-perm-forget]');
+  if (f) {
+    await api('perms/set', {url: f.dataset.permForget, title: f.dataset.kind, range: ''});
+    const ul = f.closest('ul'); f.parentNode.remove();
+    if (ul && !ul.children.length) ul.closest('.permsite').remove();
+    return;
+  }
+  const c = e.target.closest('[data-perm-clear]');
+  if (c) { await api('perms/clear', {url: c.dataset.permClear}); c.closest('.permsite').remove(); }
+});
 async function save(obj, reload) { const ok = await api('settings', obj); if (ok && reload) location.reload(); return ok; }
 document.querySelectorAll('[data-key]').forEach(el => el.addEventListener('change', () => {
   let v = el.type === 'checkbox' ? el.checked : el.value;
@@ -1934,6 +2033,8 @@ addEventListener('scroll', mark, {passive: true}); mark();
         .replace("LVL_STD", &lvl("standard", "Standard", "Ads and trackers. Recommended."))
         .replace("LVL_STRICT", &lvl("strict", "Strict", "Also cookie banners, popups and other annoyances. May break some sites."))
         .replace("CHIPS", &chips)
+        .replace("PERM_DEFAULTS", &perm_defaults)
+        .replace("PERM_SITES", &perm_sites)
         .replace("RULES", &esc(&st.adblock_custom))
         .replace("EXTS", &exts)
         .replace("TORSTATE", &torstate)

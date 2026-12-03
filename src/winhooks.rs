@@ -1022,3 +1022,109 @@ pub fn download_action(id: u64, what: &str) -> bool {
         }
     })
 }
+
+// ------------------------------------------------------------------ site permissions
+
+/// A site asking for a permission it has no saved choice for. Goat shows its own prompt and
+/// answers with `perm_answer(id, …)`.
+use crate::PermAsk;
+
+thread_local! {
+    static PERM_PENDING: std::cell::RefCell<std::collections::HashMap<u64, (ICoreWebView2PermissionRequestedEventArgs, ICoreWebView2Deferral)>> = Default::default();
+}
+static NEXT_PERM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn perm_kind_name(k: i32) -> Option<&'static str> {
+    Some(match k {
+        1 => "microphone",
+        2 => "camera",
+        3 => "location",
+        4 => "notifications",
+        5 => "sensors",
+        6 => "clipboard",
+        7 => "downloads",
+        8 => "files",
+        9 => "autoplay",
+        10 => "fonts",
+        11 => "midi",
+        12 => "windows",
+        _ => return None,
+    })
+}
+
+fn perm_kind_code(name: &str) -> Option<i32> {
+    (1..=12).find(|k| perm_kind_name(*k) == Some(name))
+}
+
+/// Handle every permission request in this tab: a saved choice (or default) answers at once;
+/// otherwise `ask` is told and the request waits for `perm_answer`. WebView2's own prompt and
+/// its own memory of choices are not used: Goat's settings are the one place choices live.
+pub fn watch_permissions(
+    webview: &wry::WebView,
+    decide: impl Fn(&str, &'static str) -> Option<bool> + 'static,
+    ask: impl Fn(PermAsk) + 'static,
+) {
+    unsafe {
+        let h = webview2_com::PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+            let Some(args) = args else { return Ok(()) };
+            let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
+            let _ = args.PermissionKind(&mut kind);
+            let Some(name) = perm_kind_name(kind.0) else { return Ok(()) };
+            let mut p = PWSTR::null();
+            let uri = if args.Uri(&mut p).is_ok() { take_pwstr(p) } else { String::new() };
+            let origin = crate::store::perm_origin(&uri);
+            if let Ok(a3) = args.cast::<ICoreWebView2PermissionRequestedEventArgs3>() {
+                let _ = a3.SetSavesInProfile(false);
+            }
+            if let Ok(a2) = args.cast::<ICoreWebView2PermissionRequestedEventArgs2>() {
+                let _ = a2.SetHandled(true);
+            }
+            match decide(&origin, name) {
+                Some(allow) => {
+                    let _ = args.SetState(if allow { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY });
+                }
+                None => {
+                    let Ok(def) = args.GetDeferral() else {
+                        let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+                        return Ok(());
+                    };
+                    let id = NEXT_PERM.fetch_add(1, Ordering::Relaxed);
+                    PERM_PENDING.with(|m| m.borrow_mut().insert(id, (args.clone(), def)));
+                    crate::crashlog::debug(format!("permission asked: {origin} {name}"));
+                    ask(PermAsk { id, origin, kind: name });
+                }
+            }
+            Ok(())
+        }));
+        let mut token = Default::default();
+        let _ = webview.webview().add_PermissionRequested(&h, &mut token);
+    }
+}
+
+/// Answer a waiting request: Some(true) allow, Some(false)/None block (None = just this once).
+pub fn perm_answer(id: u64, allow: bool) {
+    if let Some((args, def)) = PERM_PENDING.with(|m| m.borrow_mut().remove(&id)) {
+        unsafe {
+            let _ = args.SetState(if allow { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY });
+            let _ = def.Complete();
+        }
+    }
+}
+
+/// Tell the web engine about a changed choice, so a site checking its permissions (without
+/// asking) sees the new answer. None = back to "ask".
+pub fn perm_sync(webview: &wry::WebView, origin: &str, kind: &str, allow: Option<bool>) {
+    let Some(code) = perm_kind_code(kind) else { return };
+    unsafe {
+        let Ok(c13) = webview.webview().cast::<ICoreWebView2_13>() else { return };
+        let Ok(profile) = c13.Profile() else { return };
+        let Ok(p4) = profile.cast::<ICoreWebView2Profile4>() else { return };
+        let state = match allow {
+            Some(true) => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+            Some(false) => COREWEBVIEW2_PERMISSION_STATE_DENY,
+            None => COREWEBVIEW2_PERMISSION_STATE_DEFAULT,
+        };
+        let done = webview2_com::SetPermissionStateCompletedHandler::create(Box::new(|_| Ok(())));
+        let _ = p4.SetPermissionState(COREWEBVIEW2_PERMISSION_KIND(code), &HSTRING::from(origin), state, &done);
+    }
+}

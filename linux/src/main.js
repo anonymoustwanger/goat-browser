@@ -211,7 +211,11 @@ const DEFAULT_SETTINGS = {
   cookies: { blockThirdParty: true, clearOnExit: false },
   pipButton: true,
   askDownload: true, // ask where to save each download
-  downloadBar: true, // a bar along the bottom with each download's progress // a Pop out (picture in picture) button on videos
+  downloadBar: true, // a bar along the bottom with each download's progress
+  // Site permissions (same as Windows Goat): origin -> { camera: 'allow' | 'block', ... }, and
+  // what happens for anything not listed: 'ask' / 'allow' / 'block' per permission.
+  sitePerms: {},
+  permDefaults: {}, // a Pop out (picture in picture) button on videos
   uploads: { paste: true }, // paste: offer the clipboard's image when a site asks for an image file
   extensions: { unpacked: [], hidden: [], pinned: null }, // pinned: ids shown in the toolbar
   proxy: { mode: 'system', type: 'socks5', host: '', port: '', bypass: '<local>', pacUrl: '', username: '', password: '' },
@@ -1070,43 +1074,88 @@ app.on('login', (event, _wc, details, authInfo, callback) => {
 });
 
 // ---------------------------------------------------------------- permissions
+// Like Windows Goat: each site's choice is remembered (Settings > Site permissions), and anything
+// not chosen yet follows the defaults there. Private windows only remember until they close.
 const ALWAYS_ALLOW = new Set(['fullscreen', 'clipboard-sanitized-write', 'pointerLock']);
-const ASKABLE = new Set(['media', 'geolocation', 'notifications', 'display-capture',
-  'midi', 'midiSysex', 'idle-detection', 'window-management']);
-const PERM_LABEL = {
-  geolocation: 'location', notifications: 'notifications', 'display-capture': 'screen',
-  midi: 'MIDI devices', midiSysex: 'MIDI devices', 'idle-detection': 'idle detection',
-  'window-management': 'window placement',
+// Electron permission -> Goat's name for it (null = ask every time, never remembered).
+const PERM_NAME = {
+  geolocation: 'location', notifications: 'notifications', 'clipboard-read': 'clipboard',
+  midi: 'midi', midiSysex: 'midi', 'window-management': 'windows', fileSystem: 'files',
+  'display-capture': null, 'idle-detection': null,
 };
+const PERMS = {
+  camera: ['Use your camera', 'ask'], microphone: ['Use your microphone', 'ask'],
+  location: ['Know your location', 'ask'], notifications: ['Show notifications', 'ask'],
+  clipboard: ['See text and images copied to the clipboard', 'ask'],
+  downloads: ['Download several files automatically', 'ask'], midi: ['Use your MIDI devices', 'ask'],
+  windows: ['Manage windows on all your displays', 'ask'], sensors: ['Use motion sensors', 'allow'],
+  fonts: ['Use the fonts on your computer', 'ask'], autoplay: ['Play sound and video automatically', 'allow'],
+  files: ['Edit files on your computer', 'ask'],
+};
+const ONE_OFF_LABEL = { 'display-capture': 'Share your screen', 'idle-detection': 'Know when you are idle' };
+
+/// Goat's names for what this request wants (camera + microphone may come together).
+function permNames(permission, details) {
+  if (permission === 'media') {
+    const m = (details && details.mediaTypes) || [];
+    const out = [];
+    if (m.includes('video')) out.push('camera');
+    if (m.includes('audio')) out.push('microphone');
+    return out.length ? out : ['camera', 'microphone'];
+  }
+  const n = PERM_NAME[permission];
+  return n ? [n] : [];
+}
+function isPrivate(wc) { return !!(privSes && wc && wc.session === privSes); }
+/// true allow, false block, undefined ask.
+function permDecision(origin, name, priv) {
+  if (priv && permDecisions.has(`${origin}|${name}`)) return permDecisions.get(`${origin}|${name}`);
+  const site = (settings.sitePerms || {})[origin] || {};
+  const v = site[name] || (settings.permDefaults || {})[name] || (PERMS[name] ? PERMS[name][1] : 'ask');
+  if (priv && v === 'allow' && !(name === 'autoplay' || name === 'sensors') && !site[name]) return undefined;
+  return v === 'allow' ? true : v === 'block' ? false : undefined;
+}
+function setPerm(origin, name, value, priv) {
+  if (priv) { if (value == null) permDecisions.delete(`${origin}|${name}`); else permDecisions.set(`${origin}|${name}`, value); return; }
+  const all = { ...(settings.sitePerms || {}) };
+  const site = { ...(all[origin] || {}) };
+  if (value == null) delete site[name]; else site[name] = value ? 'allow' : 'block';
+  if (Object.keys(site).length) all[origin] = site; else delete all[origin];
+  settings = { ...settings, sitePerms: all };
+  saveSettings();
+}
 
 function onPermissionRequest(wc, permission, callback, details) {
   if (ALWAYS_ALLOW.has(permission)) { callback(true); return; }
-  if (!ASKABLE.has(permission)) { callback(false); return; }
   const origin = originOf(details.requestingUrl || wc.getURL());
-  const key = `${origin}|${permission}|${(details.mediaTypes || []).join(',')}`;
-  if (permDecisions.has(key)) { callback(permDecisions.get(key)); return; }
-  let what = PERM_LABEL[permission] || permission;
-  if (permission === 'media') {
-    const m = details.mediaTypes || [];
-    what = m.includes('video') && m.includes('audio') ? 'camera and microphone'
-      : m.includes('video') ? 'camera' : 'microphone';
-  }
+  const priv = isPrivate(wc);
+  const names = permNames(permission, details);
+  const oneOff = !names.length && ONE_OFF_LABEL[permission];
+  if (!names.length && !oneOff) { callback(false); return; }
+  const decided = names.map((n) => permDecision(origin, n, priv));
+  if (names.length && decided.some((d) => d === false)) { callback(false); return; }
+  if (names.length && decided.every((d) => d === true)) { callback(true); return; }
+  const asking = names.filter((_, i) => decided[i] === undefined);
+  const lines = oneOff ? [ONE_OFF_LABEL[permission]] : asking.map((n) => (PERMS[n] ? PERMS[n][0] : n));
+  const host = origin.replace(/^[a-z]+:\/\//, '');
   dialog.showMessageBox(win, {
     type: 'question', buttons: ['Block', 'Allow'], defaultId: 0, cancelId: 0,
-    message: `${origin} wants to use your ${what}.`,
-    detail: 'This choice lasts until you close Goat.',
+    message: `${host} wants to`,
+    detail: lines.map((l) => '• ' + l).join('\n') + (oneOff ? '' : '\n\nGoat remembers this for the site. Change it in Settings > Site permissions.'),
   }).then(({ response }) => {
     const ok = response === 1;
-    permDecisions.set(key, ok);
+    for (const n of asking) setPerm(origin, n, ok, priv);
     callback(ok);
   }).catch(() => callback(false));
 }
 
-function onPermissionCheck(_wc, permission, requestingOrigin) {
+function onPermissionCheck(wc, permission, requestingOrigin, details) {
   if (ALWAYS_ALLOW.has(permission)) return true;
-  const prefix = `${originOf(requestingOrigin)}|${permission}|`;
-  for (const [k, v] of permDecisions) if (k.startsWith(prefix) && v) return true;
-  return false;
+  const origin = originOf(requestingOrigin);
+  let names = permNames(permission, details);
+  if (permission === 'media' && details && details.mediaType) names = [details.mediaType === 'video' ? 'camera' : 'microphone'];
+  if (!names.length) return false;
+  return names.every((n) => permDecision(origin, n, isPrivate(wc)) === true);
 }
 
 // -------------------------------------------------------------------- session
@@ -3194,6 +3243,19 @@ function wirePagesIpc() {
     await ses.cookies.set(details);
     return true;
   }));
+  ipcMain.handle('goat:perms-set', fromPage('settings', (origin, name, value) => {
+    if (!PERMS[name]) return false;
+    setPerm(String(origin), name, value === 'allow' ? true : value === 'block' ? false : null, false);
+    return true;
+  }));
+  ipcMain.handle('goat:perms-clear', fromPage('settings', (origin) => {
+    const all = { ...(settings.sitePerms || {}) };
+    delete all[String(origin)];
+    settings = { ...settings, sitePerms: all };
+    saveSettings();
+    return true;
+  }));
+  ipcMain.handle('goat:perms-info', fromPage('settings', () => Object.entries(PERMS).map(([k, v]) => ({ key: k, label: v[0], def: v[1] }))));
   ipcMain.handle('goat:cookies-clear', fromPage('settings', async () => {
     await ses.clearStorageData({ storages: ['cookies'] });
     return true;

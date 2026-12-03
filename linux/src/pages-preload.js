@@ -53,6 +53,7 @@ if (host === 'history') {
       set: call('cookies-set'),
       clear: call('cookies-clear'),
     },
+    perms: { set: call('perms-set'), clear: call('perms-clear'), info: call('perms-info') },
     clearBrowsingData: call('clear-data'),
     uninstall: call('uninstall'),
     profiles: {

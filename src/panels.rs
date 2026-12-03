@@ -230,6 +230,16 @@ impl App {
                 card_w = 290.0;
                 card_h = 52.0;
             }
+            Popup::Permission => {
+                card_w = 360.0;
+                let n = self.perm_asks.first().map(|p| p.asks.iter().map(|a| a.1).collect::<std::collections::BTreeSet<_>>().len()).unwrap_or(1);
+                card_h = 18.0 + 22.0 + 10.0 + n as f32 * 30.0 + 16.0 + 34.0 + 16.0;
+            }
+            Popup::SiteInfo => {
+                card_w = 380.0;
+                let n = self.site_info_kinds().len();
+                card_h = 18.0 + 22.0 + 24.0 + 14.0 + n as f32 * 38.0 + 12.0 + 34.0 + 16.0;
+            }
             Popup::AppLink => {
                 card_w = 400.0;
                 card_h = 20.0 + 26.0 + 10.0 + 40.0 + 30.0 + 18.0 + 36.0 + 18.0;
@@ -270,6 +280,8 @@ impl App {
             Popup::PageMenu => "pagemenu",
             Popup::Volume => "volume",
             Popup::TorCircuit => "torcircuit",
+            Popup::Permission => "permission",
+            Popup::SiteInfo => "siteinfo",
         };
         let title = format!("Goat pop-up {name}");
         let vid = ViewportId::from_hash_of(match popup {
@@ -285,6 +297,8 @@ impl App {
             Popup::PageMenu => "pagemenu",
             Popup::Volume => "volume",
             Popup::TorCircuit => "torcircuit",
+            Popup::Permission => "permission",
+            Popup::SiteInfo => "siteinfo",
         });
         // A new pop-up is created hidden; once Windows' own show animation is switched off it's
         // shown and fades/grows in from its centre.
@@ -332,6 +346,8 @@ impl App {
             Popup::PageMenu => "pop-up window: page menu",
             Popup::Volume => "pop-up window: volume",
             Popup::TorCircuit => "pop-up window: tor circuit",
+            Popup::Permission => "pop-up window: permission",
+            Popup::SiteInfo => "pop-up window: site info",
         });
         let mut suggest_took_focus = false;
         ctx.show_viewport_immediate(vid, builder, |ui, _class| {
@@ -437,13 +453,15 @@ impl App {
                 Popup::Zoom => self.draw_zoom(ui, &p, card_r, &pal, &mut local),
                 Popup::Volume => self.draw_volume(ui, &p, card_r, &pal, &mut local),
                 Popup::TorCircuit => self.draw_tor_circuit(ui, &p, card_r, &pal, &mut local),
+                Popup::Permission => self.draw_permission(ui, &p, card_r, &pal, &mut local),
+                Popup::SiteInfo => self.draw_site_info(ui, &p, card_r, &pal, &mut local),
             }
             if closing.is_some() {
                 return;
             }
             // Most actions close the panel; the shield's own switches keep it open.
             for c in local {
-                let keep = matches!(c, Cmd::SetAdblock(_) | Cmd::SetLevel(_) | Cmd::ToggleSiteAdblock | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::SetTheme(_))
+                let keep = matches!(c, Cmd::SetAdblock(_) | Cmd::SetLevel(_) | Cmd::ToggleSiteAdblock | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::SetTheme(_) | Cmd::SitePerm(..) | Cmd::SitePermsReset(_))
                     || popup == Popup::Zoom
                     || popup == Popup::Volume;
                 if !keep {
@@ -760,6 +778,144 @@ impl App {
     }
 
     /// "Open Roblox?": a site wants to start an app on this PC.
+    /// "meet.google.com wants to: use your camera, use your microphone" — Block / Allow.
+    fn draw_permission(&mut self, ui: &mut Ui, p: &Painter, card_r: Rect, pal: &Palette, cmds: &mut Vec<Cmd>) {
+        let Some(pp) = self.perm_asks.first() else { return };
+        let ctx = ui.ctx().clone();
+        let x0 = card_r.left() + 18.0;
+        let w = card_r.width() - 36.0;
+        let mut y = card_r.top() + 18.0;
+        let host = pp.origin.split("://").nth(1).unwrap_or(&pp.origin).to_string();
+        text_elided(p, pos2(x0, y + 11.0), &format!("{host} wants to"), bold(14.0), pal.text, w, Align2::LEFT_CENTER);
+        y += 22.0 + 10.0;
+        let mut kinds: Vec<&'static str> = pp.asks.iter().map(|a| a.1).collect();
+        kinds.sort();
+        kinds.dedup();
+        for k in &kinds {
+            let ic = Rect::from_min_size(pos2(x0, y + 4.0), Vec2::splat(22.0));
+            p.rect_filled(ic, 6, alpha(pal.accent, 0.14));
+            icons::draw(p, ic.shrink(4.0), perm_icon(k), pal.accent, 1.4);
+            let label = crate::store::PERMS.iter().find(|x| x.0 == *k).map(|x| x.1).unwrap_or("Use a permission");
+            text_elided(p, pos2(ic.right() + 10.0, ic.center().y), label, font(13.0), pal.text, w - 32.0, Align2::LEFT_CENTER);
+            y += 30.0;
+        }
+        y += 16.0;
+        let bw = 100.0;
+        let allow = Rect::from_min_size(pos2(card_r.right() - 18.0 - bw, y), vec2(bw, 34.0));
+        let block = Rect::from_min_size(pos2(allow.left() - 10.0 - bw, y), vec2(bw, 34.0));
+        let ra = ui.interact(allow, Id::new("perm-allow"), Sense::click());
+        paint::accent_fill(p, allow, 9, pal);
+        if ra.hovered() {
+            p.rect_filled(allow, 9, alpha(Color32::WHITE, 0.10));
+        }
+        p.text(allow.center(), Align2::CENTER_CENTER, "Allow", bold(13.0), pal.ink);
+        let rb = ui.interact(block, Id::new("perm-block"), Sense::click());
+        let h = crate::anim::hover(&ctx, Id::new("perm-block-h"), rb.hovered(), 0.12);
+        p.rect_filled(block, 9, mix(pal.bg2, pal.bg3, h));
+        p.rect_stroke(block, 9, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+        p.text(block.center(), Align2::CENTER_CENTER, "Block", font(13.0), pal.text);
+        if ra.clicked() {
+            cmds.push(Cmd::PermAnswer(Some(true)));
+        } else if rb.clicked() {
+            cmds.push(Cmd::PermAnswer(Some(false)));
+        } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cmds.push(Cmd::PermAnswer(None));
+        }
+    }
+
+    /// The permissions shown in the site info pop-up: the common ones plus any this site has set.
+    pub fn site_info_kinds(&self) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = vec!["camera", "microphone", "location", "notifications", "clipboard"];
+        if let Some(o) = &self.site_info {
+            if let Some(m) = self.settings().site_perms.get(o) {
+                for k in m.keys() {
+                    if let Some(p) = crate::store::PERMS.iter().find(|p| p.0 == k.as_str()) {
+                        if !v.contains(&p.0) {
+                            v.push(p.0);
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    /// Click the lock in the address bar: the connection, then each permission as Ask / Allow / Block.
+    fn draw_site_info(&mut self, ui: &mut Ui, p: &Painter, card_r: Rect, pal: &Palette, cmds: &mut Vec<Cmd>) {
+        let Some(origin) = self.site_info.clone() else { return };
+        let ctx = ui.ctx().clone();
+        let x0 = card_r.left() + 18.0;
+        let w = card_r.width() - 36.0;
+        let mut y = card_r.top() + 18.0;
+        let host = origin.split("://").nth(1).unwrap_or(&origin).to_string();
+        text_elided(p, pos2(x0, y + 11.0), &host, bold(15.0), pal.text, w, Align2::LEFT_CENTER);
+        y += 22.0;
+        let secure = origin.starts_with("https://");
+        let (ic, col, msg) = if secure { (icons::LOCK, pal.accent, "Connection is secure") } else { (icons::WARN, pal.warn, "Connection isn't secure — don't enter passwords here") };
+        icons::draw(p, Rect::from_min_size(pos2(x0, y + 5.0), Vec2::splat(13.0)), ic, col, 1.5);
+        text_elided(p, pos2(x0 + 20.0, y + 12.0), msg, font(12.5), if secure { pal.muted } else { pal.warn }, w - 20.0, Align2::LEFT_CENTER);
+        y += 24.0 + 6.0;
+        p.line_segment([pos2(card_r.left() + 12.0, y), pos2(card_r.right() - 12.0, y)], Stroke::new(1.0, pal.line));
+        y += 8.0;
+        let saved = self.settings().site_perms.get(&origin).cloned().unwrap_or_default();
+        for k in self.site_info_kinds() {
+            let row_c = y + 19.0;
+            icons::draw(p, Rect::from_min_size(pos2(x0, row_c - 8.0), Vec2::splat(16.0)), perm_icon(k), pal.muted, 1.4);
+            p.text(pos2(x0 + 26.0, row_c), Align2::LEFT_CENTER, crate::store::perm_label(k), font(13.0), pal.text);
+            // Ask / Allow / Block.
+            let cur: Option<bool> = saved.get(k).map(|v| v == "allow");
+            let seg_w = 58.0;
+            let total = seg_w * 3.0;
+            let seg0 = Rect::from_min_size(pos2(card_r.right() - 18.0 - total, row_c - 13.0), vec2(total, 26.0));
+            p.rect_filled(seg0, 8, pal.bg);
+            p.rect_stroke(seg0, 8, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+            for (i, (label, val)) in [("Ask", None), ("Allow", Some(true)), ("Block", Some(false))].into_iter().enumerate() {
+                let r = Rect::from_min_size(pos2(seg0.left() + i as f32 * seg_w, seg0.top()), vec2(seg_w, 26.0));
+                let resp = ui.interact(r, Id::new(("siteperm", k, i)), Sense::click());
+                let on = cur == val;
+                if on {
+                    let fill = match val { Some(true) => alpha(pal.accent, 0.28), Some(false) => alpha(pal.danger, 0.25), None => pal.bg3 };
+                    p.rect_filled(r.shrink(2.0), 6, fill);
+                } else if resp.hovered() {
+                    p.rect_filled(r.shrink(2.0), 6, alpha(pal.bg3, 0.6));
+                }
+                let label = if val.is_none() && cur.is_none() {
+                    // Ask means "the default", which may itself be allow or block.
+                    match self.sh.store.lock().unwrap().perm_decision("", k) { Some(true) => "Default", Some(false) => "Default", None => "Ask" }
+                } else {
+                    label
+                };
+                p.text(r.center(), Align2::CENTER_CENTER, label, if on { bold(12.0) } else { font(12.0) }, if on { pal.text } else { pal.muted });
+                if resp.clicked() && !on {
+                    cmds.push(Cmd::SitePerm(origin.clone(), k, val));
+                }
+            }
+            y += 38.0;
+        }
+        y += 12.0;
+        let any = !saved.is_empty();
+        let reset = Rect::from_min_size(pos2(x0, y), vec2(150.0, 34.0));
+        if any {
+            let rr = ui.interact(reset, Id::new("siteperm-reset"), Sense::click());
+            let h = crate::anim::hover(&ctx, Id::new("siteperm-reset-h"), rr.hovered(), 0.12);
+            p.rect_filled(reset, 9, mix(pal.bg2, pal.bg3, h));
+            p.rect_stroke(reset, 9, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+            p.text(reset.center(), Align2::CENTER_CENTER, "Reset permissions", font(12.5), pal.text);
+            if rr.clicked() {
+                cmds.push(Cmd::SitePermsReset(origin.clone()));
+            }
+        }
+        let more = Rect::from_min_size(pos2(card_r.right() - 18.0 - 130.0, y), vec2(130.0, 34.0));
+        let rm = ui.interact(more, Id::new("siteperm-more"), Sense::click());
+        let h = crate::anim::hover(&ctx, Id::new("siteperm-more-h"), rm.hovered(), 0.12);
+        p.rect_filled(more, 9, mix(pal.bg2, pal.bg3, h));
+        p.rect_stroke(more, 9, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+        p.text(more.center(), Align2::CENTER_CENTER, "All site settings", font(12.5), pal.text);
+        if rm.clicked() {
+            cmds.push(Cmd::OpenPage("settings#permissions"));
+        }
+    }
+
     fn draw_app_link(&mut self, ui: &mut Ui, p: &Painter, card_r: Rect, pal: &Palette, cmds: &mut Vec<Cmd>) {
         let Some(pa) = self.pending_app.clone() else { return };
         let ctx = ui.ctx().clone();
@@ -1402,5 +1558,18 @@ impl App {
             }
         }
         let _ = PURPLE;
+    }
+}
+
+/// The icon for a site permission.
+pub fn perm_icon(kind: &str) -> icons::Icon {
+    match kind {
+        "camera" => icons::CAMERA,
+        "microphone" => icons::MIC,
+        "location" => icons::PINPOINT,
+        "notifications" => icons::BELL,
+        "clipboard" => icons::COPY,
+        "downloads" => icons::DOWNLOAD,
+        _ => icons::TUNE,
     }
 }

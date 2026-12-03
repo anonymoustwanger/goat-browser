@@ -44,6 +44,7 @@ function fillFields() {
   $('rules').value = S.adblock.customRules;
   renderAllowlist();
   renderForget();
+  renderPerms();
   renderProfiles();
   syncProxyFields();
   $('librefields').hidden = S.languages.engine !== 'libre';
@@ -160,6 +161,43 @@ function markRestart() {
     const k = em.dataset.restart;
     if (!(k in START)) START[k] = get(S, k);
     em.hidden = get(S, k) === START[k];
+  }
+}
+
+// ------------------------------------------------------------ site permissions
+const PERM_LABEL = {
+  camera: 'Camera', microphone: 'Microphone', location: 'Location', notifications: 'Notifications',
+  clipboard: 'Clipboard', downloads: 'Automatic downloads', midi: 'MIDI devices', windows: 'Window management',
+  sensors: 'Motion sensors', fonts: 'Fonts', autoplay: 'Autoplay', files: 'File editing',
+};
+let PERM_INFO = [];
+async function renderPerms() {
+  if (!api.perms) return;
+  if (!PERM_INFO.length) PERM_INFO = await api.perms.info();
+  const box = $('permdefaults');
+  box.textContent = '';
+  for (const p of PERM_INFO) {
+    const cur = (S.permDefaults || {})[p.key] || p.def;
+    const sel = el('select', {
+      onchange: async () => { S = await api.setSettings({ permDefaults: { [p.key]: sel.value } }); },
+    }, el('option', { value: 'ask' }, 'Ask'), el('option', { value: 'allow' }, 'Allow'), el('option', { value: 'block' }, 'Block'));
+    sel.value = cur;
+    box.append(el('label', { class: 'row' }, el('span', {}, el('b', {}, PERM_LABEL[p.key] || p.key), el('small', {}, p.label)), sel));
+  }
+  const sites = $('permsites');
+  sites.textContent = '';
+  const all = S.sitePerms || {};
+  if (!Object.keys(all).length) { sites.append(el('p', { class: 'muted' }, 'No choices saved yet.')); return; }
+  for (const origin of Object.keys(all).sort()) {
+    const ul = el('ul', { class: 'chips' });
+    for (const [k, v] of Object.entries(all[origin])) {
+      ul.append(el('li', { class: v }, `${PERM_LABEL[k] || k}: ${v === 'allow' ? 'Allowed' : 'Blocked'}`,
+        el('button', { class: 'x', title: 'Forget', onclick: async () => { await api.perms.set(origin, k, null); S = (await api.getSettings()).settings; renderPerms(); } }, '×')));
+    }
+    sites.append(el('div', { class: 'permsite' },
+      el('div', { class: 'permhead' }, el('b', {}, origin.replace(/^[a-z]+:\/\//, '')),
+        el('button', { class: 'danger small', onclick: async () => { await api.perms.clear(origin); S = (await api.getSettings()).settings; renderPerms(); } }, 'Reset')),
+      ul));
   }
 }
 

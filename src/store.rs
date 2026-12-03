@@ -62,6 +62,14 @@ pub struct Settings {
     pub adblock_skip_extensions: bool,
     /// "site|scheme" pairs allowed to open apps without asking (e.g. "roblox.com|roblox-player").
     pub app_links_allowed: Vec<String>,
+    /// Site permissions, like other browsers: site (origin, e.g. "https://meet.google.com") →
+    /// permission → "allow" / "block". Anything not listed follows `perm_defaults`.
+    #[serde(default)]
+    pub site_perms: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// What happens when a site asks for a permission it has no choice saved for:
+    /// "ask" (the default), "allow" or "block".
+    #[serde(default)]
+    pub perm_defaults: std::collections::BTreeMap<String, String>,
     /// Zoom remembered per site (host → factor), like Chrome.
     pub site_zoom: std::collections::BTreeMap<String, f64>,
     /// Experimental: play page sound from Goat.exe so Discord can stream it.
@@ -143,6 +151,8 @@ impl Default for Settings {
             pinned_extensions: Vec::new(),
             adblock_skip_extensions: true,
             app_links_allowed: Vec::new(),
+            site_perms: Default::default(),
+            perm_defaults: Default::default(),
             site_zoom: Default::default(),
             discord_audio: false,
             private_extensions: Vec::new(),
@@ -423,6 +433,86 @@ pub fn set_startup_profile(p: Option<&str>) {
 }
 
 /// Profiles that exist: "" (default) first, then the named ones.
+/// Site permissions Goat manages: (key, what the prompt calls it, default when nothing is set).
+pub const PERMS: &[(&str, &str, &str)] = &[
+    ("camera", "Use your camera", "ask"),
+    ("microphone", "Use your microphone", "ask"),
+    ("location", "Know your location", "ask"),
+    ("notifications", "Show notifications", "ask"),
+    ("clipboard", "See text and images copied to the clipboard", "ask"),
+    ("downloads", "Download several files automatically", "ask"),
+    ("midi", "Use your MIDI devices", "ask"),
+    ("windows", "Manage windows on all your displays", "ask"),
+    ("sensors", "Use motion sensors", "allow"),
+    ("fonts", "Use the fonts on your computer", "ask"),
+    ("autoplay", "Play sound and video automatically", "allow"),
+    ("files", "Edit files on your computer", "ask"),
+];
+
+pub fn perm_label(kind: &str) -> &'static str {
+    match kind {
+        "camera" => "Camera",
+        "microphone" => "Microphone",
+        "location" => "Location",
+        "notifications" => "Notifications",
+        "clipboard" => "Clipboard",
+        "downloads" => "Automatic downloads",
+        "midi" => "MIDI devices",
+        "windows" => "Window management",
+        "sensors" => "Motion sensors",
+        "fonts" => "Fonts",
+        "autoplay" => "Autoplay",
+        "files" => "File editing",
+        _ => "Permission",
+    }
+}
+
+/// The site a permission belongs to: scheme://host[:port] of the page asking.
+pub fn perm_origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+    format!("{}://{}", scheme.to_lowercase(), host.to_lowercase())
+}
+
+impl Store {
+    /// What to do when `origin` asks for `kind`: Some(true) allow, Some(false) block, None ask.
+    pub fn perm_decision(&self, origin: &str, kind: &str) -> Option<bool> {
+        let s = &self.data.settings;
+        let v = s
+            .site_perms
+            .get(origin)
+            .and_then(|m| m.get(kind))
+            .or_else(|| s.perm_defaults.get(kind))
+            .map(|v| v.as_str())
+            .unwrap_or_else(|| PERMS.iter().find(|p| p.0 == kind).map(|p| p.2).unwrap_or("ask"));
+        match v {
+            "allow" => Some(true),
+            "block" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Save (Some) or forget (None, back to the default) a site's choice.
+    pub fn set_perm(&mut self, origin: &str, kind: &str, allow: Option<bool>) {
+        let m = &mut self.data.settings.site_perms;
+        match allow {
+            Some(a) => {
+                m.entry(origin.to_string()).or_default().insert(kind.to_string(), if a { "allow" } else { "block" }.to_string());
+            }
+            None => {
+                if let Some(e) = m.get_mut(origin) {
+                    e.remove(kind);
+                    if e.is_empty() {
+                        m.remove(origin);
+                    }
+                }
+            }
+        }
+        self.save();
+    }
+}
+
 /// Saves happen on a background thread: writing the data file used to run on the UI thread, so a
 /// slow or busy disk froze Goat (several seconds at a time). Saves that pile up while one is
 /// being written are merged: only the newest copy of each file is written.
@@ -830,6 +920,21 @@ pub fn host_of(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn site_perms() {
+        let mut s = Store::in_memory();
+        let o = perm_origin("https://Meet.Google.com/abc?x=1");
+        assert_eq!(o, "https://meet.google.com");
+        assert_eq!(s.perm_decision(&o, "camera"), None);
+        assert_eq!(s.perm_decision(&o, "autoplay"), Some(true));
+        s.set_perm(&o, "camera", Some(true));
+        assert_eq!(s.perm_decision(&o, "camera"), Some(true));
+        s.data.settings.perm_defaults.insert("location".into(), "block".into());
+        assert_eq!(s.perm_decision(&o, "location"), Some(false));
+        s.set_perm(&o, "camera", None);
+        assert!(s.data.settings.site_perms.is_empty());
+    }
+
     #[test]
     fn history_days() {
         let mut s = Store::in_memory();
