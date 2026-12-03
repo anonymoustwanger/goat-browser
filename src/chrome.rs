@@ -1000,7 +1000,12 @@ impl App {
             let last: u32 = ctx.data(|d| d.get_temp(bump_id).unwrap_or(0));
             if count > last && anim {
                 let t = now(&ctx); // never call into ctx from inside a ctx closure: egui's lock isn't re-entrant
-                ctx.data_mut(|d| d.insert_temp(Id::new("shield-bump-t"), t));
+                // At most one bump every few seconds: pages that keep sending trackers kept it
+                // (and the whole window) animating non-stop.
+                let prev: f64 = ctx.data(|d| d.get_temp(Id::new("shield-bump-t")).unwrap_or(-10.0));
+                if t - prev > 4.0 {
+                    ctx.data_mut(|d| d.insert_temp(Id::new("shield-bump-t"), t));
+                }
             }
             ctx.data_mut(|d| d.insert_temp(bump_id, count));
             let bt: f64 = ctx.data(|d| d.get_temp(Id::new("shield-bump-t")).unwrap_or(-10.0));

@@ -456,6 +456,7 @@ pub struct App {
     pub dl_bar: bool,
     /// How far the tab strip is scrolled (too many tabs to fit), and the tab it last kept in view.
     pub tab_scroll: f32,
+    last_badge_check: f64,
     pub tab_scroll_for: Option<u32>,
     /// Site icons loaded for the bookmarks bar (host → picture, None = there isn't one).
     pub site_icons: std::cell::RefCell<std::collections::HashMap<String, Option<egui::TextureHandle>>>,
@@ -736,6 +737,7 @@ fn main() -> eframe::Result<()> {
                 dl_items: Vec::new(),
                 dl_bar: false,
                 tab_scroll: 0.0,
+                last_badge_check: -100.0,
                 tab_scroll_for: None,
                 site_icons: Default::default(),
                 popup_closing: None,
@@ -883,7 +885,9 @@ fn main() -> eframe::Result<()> {
         crashlog::write("startup error", &e.to_string());
         return result;
     }
-    // Leftover threads (pipe listeners etc.) must not keep the process around.
+    // Leftover threads (pipe listeners etc.) must not keep the process around; the last saves
+    // reach the disk first.
+    store::flush_saves(std::time::Duration::from_secs(5));
     std::process::exit(0);
 }
 
@@ -3170,7 +3174,10 @@ impl App {
                 }
             }
         }
-        self.refresh_profile_badge();
+        if t - self.last_badge_check > 5.0 {
+            self.last_badge_check = t;
+            self.refresh_profile_badge();
+        }
         let st = self.settings();
         #[cfg(windows)]
         if t - self.last_ext_query > 10.0 || (self.ext_ids.is_empty() && t - self.last_ext_query > 2.0) {
@@ -3524,6 +3531,7 @@ impl eframe::App for App {
         // Never linger after closing: if shutting down the web engine hangs, end anyway.
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(4));
+            store::flush_saves(std::time::Duration::from_secs(3));
             std::process::exit(0);
         });
         self.save_session();

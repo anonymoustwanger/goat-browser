@@ -1826,7 +1826,7 @@ addEventListener('scroll', mark, {passive: true}); mark();
         }))
         .replace("PROFILELIST", &{
             let cur = crate::store::launch().profile.clone();
-            crate::store::profiles()
+            crate::store::profiles_now()
                 .iter()
                 .map(|p| {
                     let label = if p.is_empty() { "Default".to_string() } else { p.clone() };
@@ -1851,7 +1851,7 @@ addEventListener('scroll', mark, {passive: true}); mark();
         .replace("STARTPROFOPTS", &{
             let cur = crate::store::startup_profile();
             let mut o = format!("<option value=\"*ask\"{}>Ask which profile</option>", if cur.is_none() { " selected" } else { "" });
-            for p in crate::store::profiles() {
+            for p in crate::store::profiles_now() {
                 let label = if p.is_empty() { "Default".to_string() } else { p.clone() };
                 let sel = cur.as_deref() == Some(p.as_str());
                 o.push_str(&format!("<option value=\"{}\"{}>Always open {}</option>", esc(&p), if sel { " selected" } else { "" }, esc(&label)));

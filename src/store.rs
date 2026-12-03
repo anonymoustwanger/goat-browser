@@ -423,7 +423,74 @@ pub fn set_startup_profile(p: Option<&str>) {
 }
 
 /// Profiles that exist: "" (default) first, then the named ones.
+/// Saves happen on a background thread: writing the data file used to run on the UI thread, so a
+/// slow or busy disk froze Goat (several seconds at a time). Saves that pile up while one is
+/// being written are merged: only the newest copy of each file is written.
+fn write_later(path: PathBuf, text: String) {
+    use std::sync::mpsc;
+    use std::sync::OnceLock;
+    static TX: OnceLock<std::sync::Mutex<mpsc::Sender<(PathBuf, String)>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+        std::thread::Builder::new()
+            .name("save".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut got = 1;
+                    let mut latest = vec![first];
+                    // Give a burst of saves a moment to arrive, then keep only the newest per file.
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    while let Ok(more) = rx.try_recv() {
+                        got += 1;
+                        latest.retain(|(p, _)| *p != more.0);
+                        latest.push(more);
+                    }
+                    for (path, text) in latest {
+                        let tmp = path.with_extension("json.tmp");
+                        if std::fs::write(&tmp, text).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                    SAVES_PENDING.fetch_sub(got, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+            .ok();
+        std::sync::Mutex::new(tx)
+    });
+    SAVES_PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = tx.lock().unwrap().send((path, text));
+}
+
+static SAVES_PENDING: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Wait (up to `max`) for background saves to reach the disk; Goat calls this before exiting.
+pub fn flush_saves(max: std::time::Duration) {
+    let t = std::time::Instant::now();
+    while SAVES_PENDING.load(std::sync::atomic::Ordering::SeqCst) > 0 && t.elapsed() < max {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Profile folders, cached for a few seconds (this is asked for while drawing).
+static PROFILES_CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<String>)>> = std::sync::Mutex::new(None);
+
 pub fn profiles() -> Vec<String> {
+    if let Some((at, v)) = PROFILES_CACHE.lock().unwrap().as_ref() {
+        if at.elapsed() < std::time::Duration::from_secs(10) {
+            return v.clone();
+        }
+    }
+    profiles_now()
+}
+
+/// Read the profiles folder now (the profiles page, after adding or removing one).
+pub fn profiles_now() -> Vec<String> {
+    let v = read_profiles();
+    *PROFILES_CACHE.lock().unwrap() = Some((std::time::Instant::now(), v.clone()));
+    v
+}
+
+fn read_profiles() -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(app_dir().join("profiles"))
         .map(|rd| rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
@@ -585,10 +652,7 @@ impl Store {
             return;
         }
         if let Ok(s) = serde_json::to_string(&self.data) {
-            let tmp = self.path.with_extension("json.tmp");
-            if std::fs::write(&tmp, s).is_ok() {
-                let _ = std::fs::rename(&tmp, &self.path);
-            }
+            write_later(self.path.clone(), s);
         }
     }
 
