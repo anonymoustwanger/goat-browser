@@ -191,7 +191,15 @@ async function renderPerms() {
   for (const origin of Object.keys(all).sort()) {
     const ul = el('ul', { class: 'chips' });
     for (const [k, v] of Object.entries(all[origin])) {
-      ul.append(el('li', { class: v }, `${PERM_LABEL[k] || k}: ${v === 'allow' ? 'Allowed' : 'Blocked'}`,
+      const [what, until] = String(v).split('@');
+      const u = until ? Number(until) * 1000 : 0;
+      if (u && u <= Date.now()) continue;
+      let left = '';
+      if (u) {
+        const sec = (u - Date.now()) / 1000;
+        left = sec >= 172800 ? ` · ${Math.round(sec / 86400)} days left` : sec >= 3600 ? ` · ${Math.round(sec / 3600)} h left` : ` · ${Math.max(1, Math.ceil(sec / 60))} min left`;
+      }
+      ul.append(el('li', { class: what }, `${PERM_LABEL[k] || k}: ${what === 'allow' ? 'Allowed' : 'Blocked'}${left}`,
         el('button', { class: 'x', title: 'Forget', onclick: async () => { await api.perms.set(origin, k, null); S = (await api.getSettings()).settings; renderPerms(); } }, '×')));
     }
     sites.append(el('div', { class: 'permsite' },

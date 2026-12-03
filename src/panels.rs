@@ -233,7 +233,7 @@ impl App {
             Popup::Permission => {
                 card_w = 360.0;
                 let n = self.perm_asks.first().map(|p| p.asks.iter().map(|a| a.1).collect::<std::collections::BTreeSet<_>>().len()).unwrap_or(1);
-                card_h = 18.0 + 22.0 + 10.0 + n as f32 * 30.0 + 16.0 + 34.0 + 16.0;
+                card_h = 18.0 + 22.0 + 10.0 + n as f32 * 30.0 + 12.0 + 20.0 + 30.0 + 16.0 + 34.0 + 16.0;
             }
             Popup::SiteInfo => {
                 card_w = 380.0;
@@ -799,7 +799,32 @@ impl App {
             text_elided(p, pos2(ic.right() + 10.0, ic.center().y), label, font(13.0), pal.text, w - 32.0, Align2::LEFT_CENTER);
             y += 30.0;
         }
-        y += 16.0;
+        // How long to remember the answer.
+        y += 12.0;
+        p.text(pos2(x0, y + 10.0), Align2::LEFT_CENTER, "Remember for", font(12.0), pal.muted);
+        y += 20.0;
+        {
+            let n = crate::store::PERM_FOR.len();
+            let seg = Rect::from_min_size(pos2(x0, y), vec2(w, 28.0));
+            p.rect_filled(seg, 8, pal.bg);
+            p.rect_stroke(seg, 8, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+            let sw = w / n as f32;
+            for (i, (label, _)) in crate::store::PERM_FOR.iter().enumerate() {
+                let r = Rect::from_min_size(pos2(seg.left() + i as f32 * sw, seg.top()), vec2(sw, 28.0));
+                let resp = ui.interact(r, Id::new(("perm-for", i)), Sense::click());
+                let on = self.perm_for == i;
+                if on {
+                    p.rect_filled(r.shrink(2.0), 6, alpha(pal.accent, 0.25));
+                } else if resp.hovered() {
+                    p.rect_filled(r.shrink(2.0), 6, alpha(pal.bg3, 0.6));
+                }
+                p.text(r.center(), Align2::CENTER_CENTER, *label, if on { bold(12.0) } else { font(12.0) }, if on { pal.text } else { pal.muted });
+                if resp.clicked() {
+                    self.perm_for = i;
+                }
+            }
+        }
+        y += 30.0 + 16.0;
         let bw = 100.0;
         let allow = Rect::from_min_size(pos2(card_r.right() - 18.0 - bw, y), vec2(bw, 34.0));
         let block = Rect::from_min_size(pos2(allow.left() - 10.0 - bw, y), vec2(bw, 34.0));
@@ -861,9 +886,16 @@ impl App {
         for k in self.site_info_kinds() {
             let row_c = y + 19.0;
             icons::draw(p, Rect::from_min_size(pos2(x0, row_c - 8.0), Vec2::splat(16.0)), perm_icon(k), pal.muted, 1.4);
-            p.text(pos2(x0 + 26.0, row_c), Align2::LEFT_CENTER, crate::store::perm_label(k), font(13.0), pal.text);
+            let got = self.sh.store.lock().unwrap().perm_saved(&origin, k);
+            // A choice with a time limit shows how long it has left.
+            if let Some((_, Some(until))) = got {
+                p.text(pos2(x0 + 26.0, row_c - 7.0), Align2::LEFT_CENTER, crate::store::perm_label(k), font(13.0), pal.text);
+                p.text(pos2(x0 + 26.0, row_c + 9.0), Align2::LEFT_CENTER, crate::store::time_left(until), font(11.0), pal.muted);
+            } else {
+                p.text(pos2(x0 + 26.0, row_c), Align2::LEFT_CENTER, crate::store::perm_label(k), font(13.0), pal.text);
+            }
             // Ask / Allow / Block.
-            let cur: Option<bool> = saved.get(k).map(|v| v == "allow");
+            let cur: Option<bool> = got.map(|g| g.0);
             let seg_w = 58.0;
             let total = seg_w * 3.0;
             let seg0 = Rect::from_min_size(pos2(card_r.right() - 18.0 - total, row_c - 13.0), vec2(total, 26.0));

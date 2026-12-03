@@ -1108,18 +1108,45 @@ function permNames(permission, details) {
 }
 function isPrivate(wc) { return !!(privSes && wc && wc.session === privSes); }
 /// true allow, false block, undefined ask.
+/// "allow", "block" or "allow@<unix seconds>" (until then). Returns [allowed, until] or null
+/// when missing or run out.
+function parsePerm(v) {
+  if (!v) return null;
+  const [what, until] = String(v).split('@');
+  const u = until ? Number(until) : null;
+  if (u && u * 1000 <= Date.now()) return null;
+  if (what === 'allow') return [true, u];
+  if (what === 'block') return [false, u];
+  return null;
+}
 function permDecision(origin, name, priv) {
   if (priv && permDecisions.has(`${origin}|${name}`)) return permDecisions.get(`${origin}|${name}`);
   const site = (settings.sitePerms || {})[origin] || {};
-  const v = site[name] || (settings.permDefaults || {})[name] || (PERMS[name] ? PERMS[name][1] : 'ask');
-  if (priv && v === 'allow' && !(name === 'autoplay' || name === 'sensors') && !site[name]) return undefined;
+  const own = parsePerm(site[name]);
+  if (own) return own[0];
+  const v = (settings.permDefaults || {})[name] || (PERMS[name] ? PERMS[name][1] : 'ask');
+  if (priv && v === 'allow' && !(name === 'autoplay' || name === 'sensors')) return undefined;
   return v === 'allow' ? true : v === 'block' ? false : undefined;
 }
-function setPerm(origin, name, value, priv) {
+/// Forget choices whose time ran out.
+function prunePerms() {
+  const all = settings.sitePerms || {};
+  let changed = false;
+  const out = {};
+  for (const [o, m] of Object.entries(all)) {
+    const keep = {};
+    for (const [k, v] of Object.entries(m)) { if (parsePerm(v)) keep[k] = v; else changed = true; }
+    if (Object.keys(keep).length) out[o] = keep;
+  }
+  if (changed) { settings = { ...settings, sitePerms: out }; saveSettings(); }
+}
+setInterval(() => { if (settings) prunePerms(); }, 3600000).unref();
+function setPerm(origin, name, value, priv, secs) {
   if (priv) { if (value == null) permDecisions.delete(`${origin}|${name}`); else permDecisions.set(`${origin}|${name}`, value); return; }
   const all = { ...(settings.sitePerms || {}) };
   const site = { ...(all[origin] || {}) };
-  if (value == null) delete site[name]; else site[name] = value ? 'allow' : 'block';
+  if (value == null) delete site[name];
+  else site[name] = (value ? 'allow' : 'block') + (secs ? '@' + Math.floor(Date.now() / 1000 + secs) : '');
   if (Object.keys(site).length) all[origin] = site; else delete all[origin];
   settings = { ...settings, sitePerms: all };
   saveSettings();
@@ -1138,13 +1165,19 @@ function onPermissionRequest(wc, permission, callback, details) {
   const asking = names.filter((_, i) => decided[i] === undefined);
   const lines = oneOff ? [ONE_OFF_LABEL[permission]] : asking.map((n) => (PERMS[n] ? PERMS[n][0] : n));
   const host = origin.replace(/^[a-z]+:\/\//, '');
+  // Allow for a while, or for good; Block is remembered. A screen share is asked every time.
+  const choices = oneOff
+    ? [['Block', false, 0], ['Allow', true, 0]]
+    : [['Block', false, null], ['Allow this time', true, 0], ['Allow for 1 hour', true, 3600],
+      ['Allow for 1 day', true, 86400], ['Allow for 1 week', true, 7 * 86400], ['Always allow', true, null]];
   dialog.showMessageBox(win, {
-    type: 'question', buttons: ['Block', 'Allow'], defaultId: 0, cancelId: 0,
+    type: 'question', buttons: choices.map((c) => c[0]), defaultId: 0, cancelId: 0,
     message: `${host} wants to`,
-    detail: lines.map((l) => '• ' + l).join('\n') + (oneOff ? '' : '\n\nGoat remembers this for the site. Change it in Settings > Site permissions.'),
+    detail: lines.map((l) => '• ' + l).join('\n') + (oneOff ? '' : '\n\nChange it any time in Settings > Site permissions.'),
   }).then(({ response }) => {
-    const ok = response === 1;
-    for (const n of asking) setPerm(origin, n, ok, priv);
+    const [, ok, secs] = choices[response] || choices[0];
+    // "This time" (0) isn't saved.
+    if (secs !== 0) for (const n of asking) setPerm(origin, n, ok, priv, secs);
     callback(ok);
   }).catch(() => callback(false));
 }

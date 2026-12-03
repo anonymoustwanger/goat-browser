@@ -478,14 +478,11 @@ pub fn perm_origin(url: &str) -> String {
 impl Store {
     /// What to do when `origin` asks for `kind`: Some(true) allow, Some(false) block, None ask.
     pub fn perm_decision(&self, origin: &str, kind: &str) -> Option<bool> {
+        if let Some((allow, _)) = self.perm_saved(origin, kind) {
+            return Some(allow);
+        }
         let s = &self.data.settings;
-        let v = s
-            .site_perms
-            .get(origin)
-            .and_then(|m| m.get(kind))
-            .or_else(|| s.perm_defaults.get(kind))
-            .map(|v| v.as_str())
-            .unwrap_or_else(|| PERMS.iter().find(|p| p.0 == kind).map(|p| p.2).unwrap_or("ask"));
+        let v = s.perm_defaults.get(kind).map(|v| v.as_str()).unwrap_or_else(|| PERMS.iter().find(|p| p.0 == kind).map(|p| p.2).unwrap_or("ask"));
         match v {
             "allow" => Some(true),
             "block" => Some(false),
@@ -493,12 +490,28 @@ impl Store {
         }
     }
 
-    /// Save (Some) or forget (None, back to the default) a site's choice.
+    /// The site's own saved choice, if it hasn't run out: (allowed, until when — None = always).
+    pub fn perm_saved(&self, origin: &str, kind: &str) -> Option<(bool, Option<i64>)> {
+        let v = self.data.settings.site_perms.get(origin)?.get(kind)?;
+        parse_perm(v).filter(|(_, until)| until.is_none_or(|u| u > now()))
+    }
+
+    /// Save (Some) or forget (None, back to the default) a site's choice, for good.
     pub fn set_perm(&mut self, origin: &str, kind: &str, allow: Option<bool>) {
+        self.set_perm_for(origin, kind, allow, None);
+    }
+
+    /// Save a site's choice until `until` (unix seconds; None = always).
+    pub fn set_perm_for(&mut self, origin: &str, kind: &str, allow: Option<bool>, until: Option<i64>) {
         let m = &mut self.data.settings.site_perms;
         match allow {
             Some(a) => {
-                m.entry(origin.to_string()).or_default().insert(kind.to_string(), if a { "allow" } else { "block" }.to_string());
+                let v = if a { "allow" } else { "block" };
+                let v = match until {
+                    Some(u) => format!("{v}@{u}"),
+                    None => v.to_string(),
+                };
+                m.entry(origin.to_string()).or_default().insert(kind.to_string(), v);
             }
             None => {
                 if let Some(e) = m.get_mut(origin) {
@@ -511,7 +524,48 @@ impl Store {
         }
         self.save();
     }
+
+    /// Forget choices whose time ran out. True if anything was removed.
+    pub fn prune_perms(&mut self) -> bool {
+        let t = now();
+        let mut changed = false;
+        self.data.settings.site_perms.retain(|_, m| {
+            let before = m.len();
+            m.retain(|_, v| parse_perm(v).is_some_and(|(_, u)| u.is_none_or(|u| u > t)));
+            changed |= m.len() != before;
+            !m.is_empty()
+        });
+        changed
+    }
 }
+
+/// "allow", "block", or "allow@1765000000" (until that time).
+pub fn parse_perm(v: &str) -> Option<(bool, Option<i64>)> {
+    let (what, until) = match v.split_once('@') {
+        Some((w, u)) => (w, Some(u.parse::<i64>().ok()?)),
+        None => (v, None),
+    };
+    match what {
+        "allow" => Some((true, until)),
+        "block" => Some((false, until)),
+        _ => None,
+    }
+}
+
+/// "3 h left", "2 days left"…
+pub fn time_left(until: i64) -> String {
+    let s = (until - now()).max(0);
+    if s >= 2 * 86_400 {
+        format!("{} days left", (s + 43_200) / 86_400)
+    } else if s >= 3600 {
+        format!("{} h left", (s + 1800) / 3600)
+    } else {
+        format!("{} min left", ((s + 59) / 60).max(1))
+    }
+}
+
+/// How long a permission choice lasts: (label, seconds; 0 = just this time, None = always).
+pub const PERM_FOR: &[(&str, Option<i64>)] = &[("This time", Some(0)), ("1 hour", Some(3600)), ("1 day", Some(86_400)), ("1 week", Some(7 * 86_400)), ("Always", None)];
 
 /// Saves happen on a background thread: writing the data file used to run on the UI thread, so a
 /// slow or busy disk froze Goat (several seconds at a time). Saves that pile up while one is
@@ -689,7 +743,7 @@ impl Store {
         if st.data.settings.history_days.is_none() {
             st.data.settings.history_days = Some(if st.data.settings.save_history { -1 } else { 0 });
         }
-        let mut changed = st.prune_history();
+        let mut changed = st.prune_history() | st.prune_perms();
         // A download left "in progress" by a window that closed (or crashed) never finishes.
         let stale = now() - 1800;
         for d in st.data.downloads.iter_mut() {
@@ -933,6 +987,12 @@ mod tests {
         assert_eq!(s.perm_decision(&o, "location"), Some(false));
         s.set_perm(&o, "camera", None);
         assert!(s.data.settings.site_perms.is_empty());
+        s.set_perm_for(&o, "camera", Some(true), Some(now() + 3600));
+        assert_eq!(s.perm_decision(&o, "camera"), Some(true));
+        s.set_perm_for(&o, "microphone", Some(true), Some(now() - 5));
+        assert_eq!(s.perm_decision(&o, "microphone"), None);
+        assert!(s.prune_perms());
+        assert_eq!(s.data.settings.site_perms[&o].len(), 1);
     }
 
     #[test]

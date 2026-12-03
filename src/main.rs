@@ -489,6 +489,8 @@ pub struct App {
     /// Permission prompts waiting, oldest first; whether the first one's prompt has been shown.
     pub perm_asks: Vec<PendingPerm>,
     pub perm_shown: bool,
+    /// The prompt's "remember for" choice (index into store::PERM_FOR).
+    pub perm_for: usize,
     /// The site the site info pop-up is about.
     pub site_info: Option<String>,
     pub tab_scroll_for: Option<u32>,
@@ -774,6 +776,7 @@ fn main() -> eframe::Result<()> {
                 last_badge_check: -100.0,
                 perm_asks: Vec::new(),
                 perm_shown: false,
+                perm_for: store::PERM_FOR.len() - 1,
                 site_info: None,
                 tab_scroll_for: None,
                 site_icons: Default::default(),
@@ -1728,7 +1731,8 @@ impl App {
         if self.perm_shown {
             // Closed without Allow or Block.
             self.run_cmd_perm_dismiss();
-        } else if self.popup.is_none() {
+        } else if self.popup.is_none() && now(&self.ctx) > 1.5 && self.addr_rect.is_positive() {
+            // (Never on the first frames: a pop-up window can't open before Goat's own has.)
             let at = chrome::to_screen(&self.ctx, egui::pos2(self.addr_rect.left() + 2.0, self.addr_rect.bottom() + 6.0));
             self.popup = Some((Popup::Permission, at));
             self.popup_had_focus = false;
@@ -2685,15 +2689,19 @@ impl App {
                 self.perm_shown = false;
                 if !self.perm_asks.is_empty() {
                     let p = self.perm_asks.remove(0);
-                    let save = allow.is_some() && self.window_kind == TabKind::Normal;
+                    // "This time" answers without saving; otherwise saved until the chosen time.
+                    let dur = store::PERM_FOR.get(self.perm_for).map(|d| d.1).unwrap_or(None);
+                    let save = allow.is_some() && self.window_kind == TabKind::Normal && dur != Some(0);
+                    let until = dur.map(|d| store::now() + d);
                     for (id, kind) in &p.asks {
                         #[cfg(windows)]
                         winhooks::perm_answer(*id, allow == Some(true));
                         let _ = id;
                         if save {
-                            self.sh.store.lock().unwrap().set_perm(&p.origin, kind, allow);
+                            self.sh.store.lock().unwrap().set_perm_for(&p.origin, kind, allow, until);
                         }
                     }
+                    self.perm_for = store::PERM_FOR.len() - 1;
                     crashlog::debug(format!("permission answer {}: {:?} {:?}", p.origin, p.asks.iter().map(|a| a.1).collect::<Vec<_>>(), allow));
                 }
             }
@@ -3299,7 +3307,7 @@ impl App {
         if t - self.last_history_prune > 3600.0 {
             self.last_history_prune = t;
             let mut s = self.sh.store.lock().unwrap();
-            if s.prune_history() {
+            if s.prune_history() | s.prune_perms() {
                 s.save();
             }
         }

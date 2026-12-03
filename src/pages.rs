@@ -1183,15 +1183,22 @@ fn settings(s: &Store, look: &Look, sh: &Shared) -> Resp {
     } else {
         st.site_perms
             .iter()
+            .filter(|(_, m)| m.values().any(|v| crate::store::parse_perm(v).is_some_and(|(_, u)| u.is_none_or(|u| u > crate::store::now()))))
             .map(|(origin, m)| {
                 let host = origin.split("://").nth(1).unwrap_or(origin);
                 let chips: String = m
                     .iter()
+                    .filter(|(_, v)| crate::store::parse_perm(v).is_some_and(|(_, u)| u.is_none_or(|u| u > crate::store::now())))
                     .map(|(k, v)| {
                         format!(
-                            "<li class=\"{v}\">{}: {}<button class=\"x\" title=\"Forget\" data-perm-forget=\"{}\" data-kind=\"{}\">×</button></li>",
+                            "<li class=\"{}\">{}: {}<button class=\"x\" title=\"Forget\" data-perm-forget=\"{}\" data-kind=\"{}\">×</button></li>",
+                            if v.starts_with("allow") { "allow" } else { "block" },
                             esc(crate::store::perm_label(k)),
-                            if v == "allow" { "Allowed" } else { "Blocked" },
+                            match crate::store::parse_perm(v) {
+                                Some((a, Some(u))) => format!("{} · {}", if a { "Allowed" } else { "Blocked" }, crate::store::time_left(u)),
+                                Some((a, None)) => (if a { "Allowed" } else { "Blocked" }).to_string(),
+                                None => "?".to_string(),
+                            },
                             esc(origin),
                             esc(k)
                         )
