@@ -194,13 +194,23 @@ async function renderPerms() {
       const [what, until] = String(v).split('@');
       const u = until ? Number(until) * 1000 : 0;
       if (u && u <= Date.now()) continue;
-      let left = '';
+      // Allowed / Blocked, and for how long — each changeable here.
+      const state = el('select', { class: 'mini' }, el('option', { value: 'allow' }, 'Allowed'), el('option', { value: 'block' }, 'Blocked'));
+      state.value = what;
+      const time = el('select', { class: 'mini' });
       if (u) {
         const sec = (u - Date.now()) / 1000;
-        left = sec >= 172800 ? ` · ${Math.round(sec / 86400)} days left` : sec >= 3600 ? ` · ${Math.round(sec / 3600)} h left` : ` · ${Math.max(1, Math.ceil(sec / 60))} min left`;
+        const left = sec >= 172800 ? `${Math.round(sec / 86400)} days left` : sec >= 3600 ? `${Math.round(sec / 3600)} h left` : `${Math.max(1, Math.ceil(sec / 60))} min left`;
+        time.append(el('option', { value: '-1' }, left));
       }
-      ul.append(el('li', { class: what }, `${PERM_LABEL[k] || k}: ${what === 'allow' ? 'Allowed' : 'Blocked'}${left}`,
-        el('button', { class: 'x', title: 'Forget', onclick: async () => { await api.perms.set(origin, k, null); S = (await api.getSettings()).settings; renderPerms(); } }, '×')));
+      for (const [label, secs] of [['Always', 0], ['1 hour', 3600], ['1 day', 86400], ['1 week', 604800]]) time.append(el('option', { value: String(secs) }, label));
+      time.value = u ? '-1' : '0';
+      const li = el('li', { class: what }, `${PERM_LABEL[k] || k}:`, state, time,
+        el('button', { class: 'x', title: 'Forget', onclick: async () => { await api.perms.set(origin, k, null); S = (await api.getSettings()).settings; renderPerms(); } }, '×'));
+      const changed = async () => { await api.perms.set(origin, k, state.value, Number(time.value)); li.className = state.value; };
+      state.onchange = changed;
+      time.onchange = changed;
+      ul.append(li);
     }
     sites.append(el('div', { class: 'permsite' },
       el('div', { class: 'permhead' }, el('b', {}, origin.replace(/^[a-z]+:\/\//, '')),

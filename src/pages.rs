@@ -399,7 +399,13 @@ fn api_call(sh: &Arc<Shared>, api: &str, body: &[u8]) -> Resp {
         "perms/set" => {
             if let Some(k) = crate::store::PERMS.iter().find(|p| p.0 == b.title).map(|p| p.0) {
                 let v = match b.range.as_str() { "allow" => Some(true), "block" => Some(false), _ => None };
-                s.set_perm(&b.url, k, v);
+                // time: seconds from now (0 = always, -1 = keep the current time limit).
+                let until = match b.time {
+                    t if t > 0 => Some(crate::store::now() + t),
+                    -1 => s.perm_saved(&b.url, k).and_then(|x| x.1),
+                    _ => None,
+                };
+                s.set_perm_for(&b.url, k, v, until);
                 drop(s);
                 notify(Notice::PermChanged(b.url.clone(), k, v));
             }
@@ -1190,15 +1196,29 @@ fn settings(s: &Store, look: &Look, sh: &Shared) -> Resp {
                     .iter()
                     .filter(|(_, v)| crate::store::parse_perm(v).is_some_and(|(_, u)| u.is_none_or(|u| u > crate::store::now())))
                     .map(|(k, v)| {
+                        let (allowed, until) = crate::store::parse_perm(v).unwrap_or((false, None));
+                        // Allowed / Blocked, and for how long, each changeable here.
+                        let state = format!(
+                            "<select class=\"mini\" data-perm-state data-origin=\"{o}\" data-kind=\"{k}\"><option value=\"allow\"{a}>Allowed</option><option value=\"block\"{b}>Blocked</option></select>",
+                            o = esc(origin),
+                            k = esc(k),
+                            a = if allowed { " selected" } else { "" },
+                            b = if allowed { "" } else { " selected" },
+                        );
+                        let cur = match until {
+                            Some(u) => format!("<option value=\"keep\" selected>{}</option>", esc(&crate::store::time_left(u))),
+                            None => String::new(),
+                        };
+                        let time = format!(
+                            "<select class=\"mini\" data-perm-time data-origin=\"{o}\" data-kind=\"{k}\">{cur}<option value=\"0\"{al}>Always</option><option value=\"3600\">1 hour</option><option value=\"86400\">1 day</option><option value=\"604800\">1 week</option></select>",
+                            o = esc(origin),
+                            k = esc(k),
+                            al = if until.is_none() { " selected" } else { "" },
+                        );
                         format!(
-                            "<li class=\"{}\">{}: {}<button class=\"x\" title=\"Forget\" data-perm-forget=\"{}\" data-kind=\"{}\">×</button></li>",
-                            if v.starts_with("allow") { "allow" } else { "block" },
+                            "<li class=\"{}\">{}: {state}{time}<button class=\"x\" title=\"Forget\" data-perm-forget=\"{}\" data-kind=\"{}\">×</button></li>",
+                            if allowed { "allow" } else { "block" },
                             esc(crate::store::perm_label(k)),
-                            match crate::store::parse_perm(v) {
-                                Some((a, Some(u))) => format!("{} · {}", if a { "Allowed" } else { "Blocked" }, crate::store::time_left(u)),
-                                Some((a, None)) => (if a { "Allowed" } else { "Blocked" }).to_string(),
-                                None => "?".to_string(),
-                            },
                             esc(origin),
                             esc(k)
                         )
@@ -1724,6 +1744,16 @@ document.querySelectorAll('.profile').forEach(b => b.addEventListener('click', a
 document.addEventListener('change', async (e) => {
   const sel = e.target.closest('[data-perm-default]');
   if (sel) await api('perms/default', {title: sel.dataset.permDefault, range: sel.value});
+  // A site's permission: Allowed/Blocked or how long. Changing one keeps the other.
+  const st = e.target.closest('[data-perm-state],[data-perm-time]');
+  if (st) {
+    const li = st.closest('li');
+    const state = li.querySelector('[data-perm-state]').value;
+    const t = li.querySelector('[data-perm-time]').value;
+    const body = {url: st.dataset.origin, title: st.dataset.kind, range: state, time: t === 'keep' ? -1 : Number(t)};
+    await api('perms/set', body);
+    li.className = state;
+  }
 });
 document.addEventListener('click', async (e) => {
   const f = e.target.closest('[data-perm-forget]');

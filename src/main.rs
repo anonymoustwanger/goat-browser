@@ -183,8 +183,12 @@ pub struct DlItem {
 pub enum Cmd {
     /// The permission prompt: Some(allow) remembered for the site, None = closed (blocked once).
     PermAnswer(Option<bool>),
+    /// The permission prompt with several things asked: each answered as chosen in its row.
+    PermDone,
     /// Site info pop-up: set (or reset to the default, None) one permission for a site.
     SitePerm(String, &'static str, Option<bool>),
+    /// Site info pop-up: keep a site's choice for this long from now (None = always).
+    SitePermFor(String, &'static str, bool, Option<i64>),
     /// Site info pop-up: forget every permission choice for a site.
     SitePermsReset(String),
     /// Open the site info pop-up for the current page (at this screen point).
@@ -489,8 +493,9 @@ pub struct App {
     /// Permission prompts waiting, oldest first; whether the first one's prompt has been shown.
     pub perm_asks: Vec<PendingPerm>,
     pub perm_shown: bool,
-    /// The prompt's "remember for" choice (index into store::PERM_FOR).
-    pub perm_for: usize,
+    /// The prompt's answer for each permission it asks: (kind, allow, how long — index into
+    /// store::PERM_FOR).
+    pub perm_choices: Vec<(&'static str, bool, usize)>,
     /// The site the site info pop-up is about.
     pub site_info: Option<String>,
     pub tab_scroll_for: Option<u32>,
@@ -776,7 +781,7 @@ fn main() -> eframe::Result<()> {
                 last_badge_check: -100.0,
                 perm_asks: Vec::new(),
                 perm_shown: false,
-                perm_for: store::PERM_FOR.len() - 1,
+                perm_choices: Vec::new(),
                 site_info: None,
                 tab_scroll_for: None,
                 site_icons: Default::default(),
@@ -1741,6 +1746,34 @@ impl App {
         }
     }
 
+    /// Answer the open permission prompt: per permission, allow / block (None = block just this
+    /// once, not saved) and for how long (index into PERM_FOR; "This time" isn't saved).
+    fn answer_perm_prompt(&mut self, choices: &[(&'static str, Option<bool>, usize)]) {
+        if matches!(self.popup, Some((Popup::Permission, _))) {
+            self.popup = None;
+        }
+        self.perm_shown = false;
+        if self.perm_asks.is_empty() {
+            return;
+        }
+        let p = self.perm_asks.remove(0);
+        for (id, kind) in &p.asks {
+            let (allow, dur) = choices
+                .iter()
+                .find(|c| c.0 == *kind)
+                .map(|c| (c.1, store::PERM_FOR.get(c.2).map(|d| d.1).unwrap_or(None)))
+                .unwrap_or((None, Some(0)));
+            #[cfg(windows)]
+            winhooks::perm_answer(*id, allow == Some(true));
+            let _ = id;
+            if allow.is_some() && self.window_kind == TabKind::Normal && dur != Some(0) {
+                self.sh.store.lock().unwrap().set_perm_for(&p.origin, kind, allow, dur.map(|d| store::now() + d));
+            }
+        }
+        crashlog::debug(format!("permission answer {}: {:?}", p.origin, choices));
+        self.perm_choices.clear();
+    }
+
     fn run_cmd_perm_dismiss(&mut self) {
         self.perm_shown = false;
         if !self.perm_asks.is_empty() {
@@ -2683,27 +2716,13 @@ impl App {
                 }
             }
             Cmd::PermAnswer(allow) => {
-                if matches!(self.popup, Some((Popup::Permission, _))) {
-                    self.popup = None;
-                }
-                self.perm_shown = false;
-                if !self.perm_asks.is_empty() {
-                    let p = self.perm_asks.remove(0);
-                    // "This time" answers without saving; otherwise saved until the chosen time.
-                    let dur = store::PERM_FOR.get(self.perm_for).map(|d| d.1).unwrap_or(None);
-                    let save = allow.is_some() && self.window_kind == TabKind::Normal && dur != Some(0);
-                    let until = dur.map(|d| store::now() + d);
-                    for (id, kind) in &p.asks {
-                        #[cfg(windows)]
-                        winhooks::perm_answer(*id, allow == Some(true));
-                        let _ = id;
-                        if save {
-                            self.sh.store.lock().unwrap().set_perm_for(&p.origin, kind, allow, until);
-                        }
-                    }
-                    self.perm_for = store::PERM_FOR.len() - 1;
-                    crashlog::debug(format!("permission answer {}: {:?} {:?}", p.origin, p.asks.iter().map(|a| a.1).collect::<Vec<_>>(), allow));
-                }
+                // The same answer for everything asked, each kept for its own chosen time.
+                let choices: Vec<(&'static str, Option<bool>, usize)> = self.perm_choices.iter().map(|c| (c.0, allow, c.2)).collect();
+                self.answer_perm_prompt(&choices);
+            }
+            Cmd::PermDone => {
+                let choices: Vec<(&'static str, Option<bool>, usize)> = self.perm_choices.iter().map(|c| (c.0, Some(c.1), c.2)).collect();
+                self.answer_perm_prompt(&choices);
             }
             Cmd::SitePerm(origin, kind, allow) => {
                 self.sh.store.lock().unwrap().set_perm(&origin, kind, allow);
@@ -2711,6 +2730,10 @@ impl App {
                 if let Some(t) = self.active_tab() {
                     winhooks::perm_sync(&t.webview, &origin, kind, allow);
                 }
+                self.reload_internal("/settings");
+            }
+            Cmd::SitePermFor(origin, kind, allow, secs) => {
+                self.sh.store.lock().unwrap().set_perm_for(&origin, kind, Some(allow), secs.map(|d| store::now() + d));
                 self.reload_internal("/settings");
             }
             Cmd::SitePermsReset(origin) => {

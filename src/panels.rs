@@ -231,9 +231,11 @@ impl App {
                 card_h = 52.0;
             }
             Popup::Permission => {
-                card_w = 360.0;
                 let n = self.perm_asks.first().map(|p| p.asks.iter().map(|a| a.1).collect::<std::collections::BTreeSet<_>>().len()).unwrap_or(1);
-                card_h = 18.0 + 22.0 + 10.0 + n as f32 * 30.0 + 12.0 + 20.0 + 30.0 + 16.0 + 34.0 + 16.0;
+                card_w = if n > 1 { 400.0 } else { 360.0 };
+                // One permission: its list line, "Remember for", Block / Allow. Several: each gets
+                // its own Block/Allow and its own time.
+                card_h = if n > 1 { 18.0 + 22.0 + 10.0 + n as f32 * 72.0 + 8.0 + 34.0 + 16.0 } else { 18.0 + 22.0 + 10.0 + 30.0 + 12.0 + 20.0 + 30.0 + 16.0 + 34.0 + 16.0 };
             }
             Popup::SiteInfo => {
                 card_w = 380.0;
@@ -461,7 +463,7 @@ impl App {
             }
             // Most actions close the panel; the shield's own switches keep it open.
             for c in local {
-                let keep = matches!(c, Cmd::SetAdblock(_) | Cmd::SetLevel(_) | Cmd::ToggleSiteAdblock | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::SetTheme(_) | Cmd::SitePerm(..) | Cmd::SitePermsReset(_))
+                let keep = matches!(c, Cmd::SetAdblock(_) | Cmd::SetLevel(_) | Cmd::ToggleSiteAdblock | Cmd::ZoomIn | Cmd::ZoomOut | Cmd::ZoomReset | Cmd::SetTheme(_) | Cmd::SitePerm(..) | Cmd::SitePermFor(..) | Cmd::SitePermsReset(_))
                     || popup == Popup::Zoom
                     || popup == Popup::Volume;
                 if !keep {
@@ -791,41 +793,69 @@ impl App {
         let mut kinds: Vec<&'static str> = pp.asks.iter().map(|a| a.1).collect();
         kinds.sort();
         kinds.dedup();
-        for k in &kinds {
+        // Each permission's own answer: (kind, allow, how long — index into PERM_FOR).
+        if self.perm_choices.iter().map(|c| c.0).collect::<Vec<_>>() != kinds {
+            self.perm_choices = kinds.iter().map(|k| (*k, true, crate::store::PERM_FOR.len() - 1)).collect();
+        }
+        let multi = kinds.len() > 1;
+        // A row of choices drawn as one rounded bar; returns the one clicked.
+        let seg = |ui: &mut Ui, r: Rect, labels: &[&str], on: usize, id: Id, tint: Color32| -> Option<usize> {
+            p.rect_filled(r, 8, pal.bg);
+            p.rect_stroke(r, 8, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
+            let sw = r.width() / labels.len() as f32;
+            let mut hit = None;
+            for (i, label) in labels.iter().enumerate() {
+                let c = Rect::from_min_size(pos2(r.left() + i as f32 * sw, r.top()), vec2(sw, r.height()));
+                let resp = ui.interact(c, id.with(i), Sense::click());
+                if i == on {
+                    p.rect_filled(c.shrink(2.0), 6, tint);
+                } else if resp.hovered() {
+                    p.rect_filled(c.shrink(2.0), 6, alpha(pal.bg3, 0.6));
+                }
+                p.text(c.center(), Align2::CENTER_CENTER, *label, if i == on { bold(12.0) } else { font(12.0) }, if i == on { pal.text } else { pal.muted });
+                if resp.clicked() {
+                    hit = Some(i);
+                }
+            }
+            hit
+        };
+        let for_labels: Vec<&str> = crate::store::PERM_FOR.iter().map(|f| f.0).collect();
+        for (n, k) in kinds.iter().enumerate() {
             let ic = Rect::from_min_size(pos2(x0, y + 4.0), Vec2::splat(22.0));
             p.rect_filled(ic, 6, alpha(pal.accent, 0.14));
             icons::draw(p, ic.shrink(4.0), perm_icon(k), pal.accent, 1.4);
             let label = crate::store::PERMS.iter().find(|x| x.0 == *k).map(|x| x.1).unwrap_or("Use a permission");
-            text_elided(p, pos2(ic.right() + 10.0, ic.center().y), label, font(13.0), pal.text, w - 32.0, Align2::LEFT_CENTER);
-            y += 30.0;
-        }
-        // How long to remember the answer.
-        y += 12.0;
-        p.text(pos2(x0, y + 10.0), Align2::LEFT_CENTER, "Remember for", font(12.0), pal.muted);
-        y += 20.0;
-        {
-            let n = crate::store::PERM_FOR.len();
-            let seg = Rect::from_min_size(pos2(x0, y), vec2(w, 28.0));
-            p.rect_filled(seg, 8, pal.bg);
-            p.rect_stroke(seg, 8, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
-            let sw = w / n as f32;
-            for (i, (label, _)) in crate::store::PERM_FOR.iter().enumerate() {
-                let r = Rect::from_min_size(pos2(seg.left() + i as f32 * sw, seg.top()), vec2(sw, 28.0));
-                let resp = ui.interact(r, Id::new(("perm-for", i)), Sense::click());
-                let on = self.perm_for == i;
-                if on {
-                    p.rect_filled(r.shrink(2.0), 6, alpha(pal.accent, 0.25));
-                } else if resp.hovered() {
-                    p.rect_filled(r.shrink(2.0), 6, alpha(pal.bg3, 0.6));
+            if multi {
+                // Block | Allow for this one, then how long.
+                let ab = Rect::from_min_size(pos2(card_r.right() - 18.0 - 124.0, y + 2.0), vec2(124.0, 26.0));
+                text_elided(p, pos2(ic.right() + 10.0, ic.center().y), label, font(13.0), pal.text, ab.left() - ic.right() - 18.0, Align2::LEFT_CENTER);
+                let allow = self.perm_choices[n].1;
+                let tint = if allow { alpha(pal.accent, 0.28) } else { alpha(pal.danger, 0.25) };
+                if let Some(i) = seg(ui, ab, &["Block", "Allow"], allow as usize, Id::new(("perm-ab", *k)), tint) {
+                    self.perm_choices[n].1 = i == 1;
                 }
-                p.text(r.center(), Align2::CENTER_CENTER, *label, if on { bold(12.0) } else { font(12.0) }, if on { pal.text } else { pal.muted });
-                if resp.clicked() {
-                    self.perm_for = i;
+                let fr = Rect::from_min_size(pos2(ic.right() + 10.0, y + 34.0), vec2(card_r.right() - 18.0 - ic.right() - 10.0, 26.0));
+                if let Some(i) = seg(ui, fr, &for_labels, self.perm_choices[n].2, Id::new(("perm-for", *k)), alpha(pal.accent, 0.25)) {
+                    self.perm_choices[n].2 = i;
                 }
+                y += 72.0;
+            } else {
+                text_elided(p, pos2(ic.right() + 10.0, ic.center().y), label, font(13.0), pal.text, w - 32.0, Align2::LEFT_CENTER);
+                y += 30.0;
+                // How long to remember the answer.
+                y += 12.0;
+                p.text(pos2(x0, y + 10.0), Align2::LEFT_CENTER, "Remember for", font(12.0), pal.muted);
+                y += 20.0;
+                if let Some(i) = seg(ui, Rect::from_min_size(pos2(x0, y), vec2(w, 28.0)), &for_labels, self.perm_choices[0].2, Id::new("perm-for"), alpha(pal.accent, 0.25)) {
+                    self.perm_choices[0].2 = i;
+                }
+                y += 30.0 + 16.0;
             }
         }
-        y += 30.0 + 16.0;
-        let bw = 100.0;
+        if multi {
+            y += 8.0;
+        }
+        let bw = if multi { 110.0 } else { 100.0 };
         let allow = Rect::from_min_size(pos2(card_r.right() - 18.0 - bw, y), vec2(bw, 34.0));
         let block = Rect::from_min_size(pos2(allow.left() - 10.0 - bw, y), vec2(bw, 34.0));
         let ra = ui.interact(allow, Id::new("perm-allow"), Sense::click());
@@ -833,14 +863,18 @@ impl App {
         if ra.hovered() {
             p.rect_filled(allow, 9, alpha(Color32::WHITE, 0.10));
         }
-        p.text(allow.center(), Align2::CENTER_CENTER, "Allow", bold(13.0), pal.ink);
+        p.text(allow.center(), Align2::CENTER_CENTER, if multi { "Done" } else { "Allow" }, bold(13.0), pal.ink);
         let rb = ui.interact(block, Id::new("perm-block"), Sense::click());
         let h = crate::anim::hover(&ctx, Id::new("perm-block-h"), rb.hovered(), 0.12);
         p.rect_filled(block, 9, mix(pal.bg2, pal.bg3, h));
         p.rect_stroke(block, 9, Stroke::new(1.0, pal.line), egui::StrokeKind::Inside);
-        p.text(block.center(), Align2::CENTER_CENTER, "Block", font(13.0), pal.text);
+        p.text(block.center(), Align2::CENTER_CENTER, if multi { "Block all" } else { "Block" }, font(13.0), pal.text);
         if ra.clicked() {
-            cmds.push(Cmd::PermAnswer(Some(true)));
+            if multi {
+                cmds.push(Cmd::PermDone);
+            } else {
+                cmds.push(Cmd::PermAnswer(Some(true)));
+            }
         } else if rb.clicked() {
             cmds.push(Cmd::PermAnswer(Some(false)));
         } else if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -887,10 +921,33 @@ impl App {
             let row_c = y + 19.0;
             icons::draw(p, Rect::from_min_size(pos2(x0, row_c - 8.0), Vec2::splat(16.0)), perm_icon(k), pal.muted, 1.4);
             let got = self.sh.store.lock().unwrap().perm_saved(&origin, k);
-            // A choice with a time limit shows how long it has left.
-            if let Some((_, Some(until))) = got {
+            // Allowed or blocked: under the name, how long for — click to change it
+            // (1 hour → 1 day → 1 week → always).
+            if let Some((allowed, until)) = got {
                 p.text(pos2(x0 + 26.0, row_c - 7.0), Align2::LEFT_CENTER, crate::store::perm_label(k), font(13.0), pal.text);
-                p.text(pos2(x0 + 26.0, row_c + 9.0), Align2::LEFT_CENTER, crate::store::time_left(until), font(11.0), pal.muted);
+                let txt = until.map(crate::store::time_left).unwrap_or_else(|| "Always".into());
+                let g = p.layout_no_wrap(txt.clone(), font(11.0), pal.muted);
+                let tr = Rect::from_min_size(pos2(x0 + 24.0, row_c + 2.0), vec2(g.size().x + 16.0, 15.0));
+                let resp = ui.interact(tr, Id::new(("siteperm-for", k)), Sense::click()).on_hover_text("How long this lasts — click to change");
+                if resp.hovered() {
+                    p.rect_filled(tr, 4, alpha(pal.bg3, 0.8));
+                }
+                let col = if resp.hovered() { pal.text } else { pal.muted };
+                p.text(pos2(tr.left() + 2.0, tr.center().y), Align2::LEFT_CENTER, txt, font(11.0), col);
+                // A small down arrow after the text.
+                let c = pos2(tr.right() - 6.0, tr.center().y);
+                p.line_segment([c + vec2(-3.0, -1.5), c + vec2(0.0, 1.5)], Stroke::new(1.2, col));
+                p.line_segment([c + vec2(0.0, 1.5), c + vec2(3.0, -1.5)], Stroke::new(1.2, col));
+                if resp.clicked() {
+                    // Next step after the current one (timed choices count from what's left).
+                    let steps: [Option<i64>; 4] = [Some(3600), Some(86_400), Some(7 * 86_400), None];
+                    let left = until.map(|u| u - crate::store::now());
+                    let next = match left {
+                        None => steps[0],
+                        Some(l) => steps.iter().copied().find(|s| s.is_none_or(|s| s > l + 60)).unwrap_or(None),
+                    };
+                    cmds.push(Cmd::SitePermFor(origin.clone(), k, allowed, next));
+                }
             } else {
                 p.text(pos2(x0 + 26.0, row_c), Align2::LEFT_CENTER, crate::store::perm_label(k), font(13.0), pal.text);
             }

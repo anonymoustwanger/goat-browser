@@ -3276,9 +3276,15 @@ function wirePagesIpc() {
     await ses.cookies.set(details);
     return true;
   }));
-  ipcMain.handle('goat:perms-set', fromPage('settings', (origin, name, value) => {
+  ipcMain.handle('goat:perms-set', fromPage('settings', (origin, name, value, secs) => {
     if (!PERMS[name]) return false;
-    setPerm(String(origin), name, value === 'allow' ? true : value === 'block' ? false : null, false);
+    origin = String(origin);
+    // secs: how long from now (0/undefined = always, -1 = keep the current time limit).
+    if (secs === -1) {
+      const cur = parsePerm(((settings.sitePerms || {})[origin] || {})[name]);
+      secs = cur && cur[1] ? cur[1] - Date.now() / 1000 : 0;
+    }
+    setPerm(origin, name, value === 'allow' ? true : value === 'block' ? false : null, false, secs > 0 ? secs : null);
     return true;
   }));
   ipcMain.handle('goat:perms-clear', fromPage('settings', (origin) => {
