@@ -1128,3 +1128,33 @@ pub fn perm_sync(webview: &wry::WebView, origin: &str, kind: &str, allow: Option
         let _ = p4.SetPermissionState(COREWEBVIEW2_PERMISSION_KIND(code), &HSTRING::from(origin), state, &done);
     }
 }
+
+/// Windows' own Open window: a folder (`folder`) or a .crx/.zip extension package. Runs on any
+/// thread (sets COM up for itself). None when cancelled.
+pub fn pick_extension(folder: bool) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().unwrap_or_default();
+        let _ = dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | if folder { FOS_PICKFOLDERS } else { Default::default() });
+        if folder {
+            let _ = dlg.SetTitle(&HSTRING::from("Choose the extension's folder (the one with manifest.json)"));
+        } else {
+            let _ = dlg.SetTitle(&HSTRING::from("Choose an extension package"));
+            let name = HSTRING::from("Extension packages (*.crx, *.zip)");
+            let spec = HSTRING::from("*.crx;*.zip");
+            let f = [COMDLG_FILTERSPEC { pszName: windows::core::PCWSTR(name.as_ptr()), pszSpec: windows::core::PCWSTR(spec.as_ptr()) }];
+            let _ = dlg.SetFileTypes(&f);
+        }
+        dlg.Show(Some(GetForegroundWindow())).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.map(std::path::PathBuf::from)
+    }
+}

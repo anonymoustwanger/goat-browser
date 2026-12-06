@@ -201,6 +201,8 @@ struct ApiBody {
     time: i64,
     items: Vec<(String, i64)>,
     range: String,
+    /// A file's contents (base64), e.g. an extension package dropped on the page.
+    data: String,
 }
 
 fn api_call(sh: &Arc<Shared>, api: &str, body: &[u8]) -> Resp {
@@ -251,6 +253,32 @@ fn api_call(sh: &Arc<Shared>, api: &str, body: &[u8]) -> Resp {
                 "updating": sh.adblock.is_updating(),
                 "updated": sh.adblock.last_updated().map(|t| fmt_ago(t)).unwrap_or_else(|| "never".into()),
             }))
+        }
+        // Your own extensions: a folder, or a .crx / .zip picked or dropped on the page.
+        "extensions/load_unpacked" | "extensions/pick_file" => {
+            #[cfg(windows)]
+            {
+                let folder = api == "extensions/load_unpacked";
+                let me = sh.clone();
+                std::thread::spawn(move || {
+                    let Some(path) = crate::winhooks::pick_extension(folder) else { return };
+                    let r = if folder {
+                        extinstall::install_folder(&path)
+                    } else {
+                        std::fs::read(&path).map_err(|e| format!("Couldn't read the file: {e}")).and_then(|d| extinstall::install_package(&d))
+                    };
+                    (me.notify)(Notice::ExtensionInstalled(r));
+                });
+            }
+            return ok();
+        }
+        "extensions/install_file" => {
+            let Some(data) = extinstall::base64_decode(&b.data) else {
+                return respond(400, "text/plain", b"Couldn't read that file".to_vec());
+            };
+            let me = sh.clone();
+            std::thread::spawn(move || (me.notify)(Notice::ExtensionInstalled(extinstall::install_package(&data))));
+            return ok();
         }
         "extensions/install" => {
             match extinstall::parse_store_url(&b.url) {
@@ -1568,12 +1596,15 @@ fn settings(s: &Store, look: &Look, sh: &Shared) -> Resp {
     <div class="card">
       <div class="toolbar">
         <button class="primary" onclick="location.href='https://chromewebstore.google.com/category/extensions'">Get extensions from Chrome Web Store</button>
+        <button onclick="api('extensions/load_unpacked')" title="Add an extension from a folder on your computer (the one with manifest.json in it)">Load unpacked</button>
+        <button onclick="api('extensions/pick_file')" title="Add a .crx or .zip extension package">Install from file</button>
         <button onclick="api('extensions/open_folder')">Open extensions folder</button>
         <button id="restart" hidden onclick="api('restart')">Restart Goat</button>
         <span class="saved" id="extmsg"></span>
       </div>
       <form class="storeform" id="storeform"><input id="storeurl" placeholder="Paste a Chrome Web Store or Edge Add-ons link" spellcheck="false"><button>Add</button></form>
       <div class="extlist">EXTS</div>
+      <div class="dropzone" id="extdrop">Drop a <b>.crx</b> or <b>.zip</b> extension here to add it</div>
       <p class="hint">On an extension's store page, click “Add to Goat” in the address bar. New extensions turn on after a restart. Ad blockers, password managers, dark mode and other page extensions work; extension toolbar buttons and pop-ups aren't available.</p>
     </div>
   </section>
@@ -1766,6 +1797,28 @@ document.addEventListener('click', async (e) => {
   const c = e.target.closest('[data-perm-clear]');
   if (c) { await api('perms/clear', {url: c.dataset.permClear}); c.closest('.permsite').remove(); }
 });
+// Drop a .crx / .zip on the Extensions card (or anywhere on the page) to add it.
+(() => {
+  const zone = document.getElementById('extdrop');
+  if (!zone) return;
+  const isPkg = (f) => /\.(crx|zip)$/i.test(f.name);
+  document.addEventListener('dragover', (e) => {
+    if ([...(e.dataTransfer?.items || [])].some((i) => i.kind === 'file')) { e.preventDefault(); zone.classList.add('over'); }
+  });
+  document.addEventListener('dragleave', (e) => { if (!e.relatedTarget) zone.classList.remove('over'); });
+  document.addEventListener('drop', async (e) => {
+    const files = [...(e.dataTransfer?.files || [])];
+    if (!files.length) return;
+    e.preventDefault();
+    zone.classList.remove('over');
+    const f = files.find(isPkg);
+    if (!f) { zone.textContent = 'That isn\u2019t a .crx or .zip extension package'; return; }
+    zone.textContent = 'Reading ' + f.name + '\u2026';
+    const data = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(r.result); r.readAsDataURL(f); });
+    await api('extensions/install_file', {data, title: f.name});
+    zone.innerHTML = 'Drop a <b>.crx</b> or <b>.zip</b> extension here to add it';
+  });
+})();
 async function save(obj, reload) { const ok = await api('settings', obj); if (ok && reload) location.reload(); return ok; }
 document.querySelectorAll('[data-key]').forEach(el => el.addEventListener('change', () => {
   let v = el.type === 'checkbox' ? el.checked : el.value;

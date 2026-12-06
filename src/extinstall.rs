@@ -9,6 +9,10 @@ use std::path::PathBuf;
 use crate::net;
 
 pub fn ext_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Ok(d) = std::env::var("GOAT_EXT_DIR") {
+        return d.into();
+    }
     crate::store::profile_dir().join("extensions")
 }
 
@@ -224,11 +228,16 @@ pub fn install(src: Source, id: &str) -> Result<Pending, String> {
 fn install_inner(src: Source, id: &str) -> Result<Pending, String> {
     let data = net::get_bytes(&crx_url(src, id), 300 << 20, |_, _| {})?;
     let zip_bytes = crx_zip(&data)?;
-    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| format!("Couldn't open package: {e}"))?;
+    let tmp = unpack(zip_bytes, id)?;
+    pending(tmp, id.to_string())
+}
 
+/// Unzip an extension package into a hidden folder next to the installed ones.
+fn unpack(zip_bytes: &[u8], tag: &str) -> Result<PathBuf, String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|e| format!("Couldn't open package: {e}"))?;
     let root = ext_dir();
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let tmp = root.join(format!(".{id}.tmp"));
+    let tmp = root.join(format!(".{tag}.tmp"));
     let _ = std::fs::remove_dir_all(&tmp);
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -249,22 +258,139 @@ fn install_inner(src: Source, id: &str) -> Result<Pending, String> {
             std::fs::write(&out, buf).map_err(|e| e.to_string())?;
         }
     }
+    // A .zip made from a folder often has that folder at the top: use it.
+    if !tmp.join("manifest.json").exists() {
+        let dirs: Vec<PathBuf> = std::fs::read_dir(&tmp).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        if let [only] = dirs.as_slice() {
+            if only.is_dir() && only.join("manifest.json").exists() {
+                let lifted = ext_dir().join(format!(".{tag}.lift"));
+                let _ = std::fs::remove_dir_all(&lifted);
+                std::fs::rename(only, &lifted).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_dir_all(&tmp);
+                std::fs::rename(&lifted, &tmp).map_err(|e| e.to_string())?;
+            }
+        }
+    }
     if !tmp.join("manifest.json").exists() {
         let _ = std::fs::remove_dir_all(&tmp);
-        return Err("Package has no manifest.json".into());
+        return Err("That package has no manifest.json, so it isn't an extension".into());
     }
+    Ok(tmp)
+}
+
+/// An unpacked copy, ready for "Add …?".
+fn pending(tmp: PathBuf, id: String) -> Result<Pending, String> {
     let i = info(&tmp);
     let m: serde_json::Value = std::fs::read_to_string(tmp.join("manifest.json"))
         .ok()
         .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
         .unwrap_or_default();
+    if m.get("manifest_version").is_none() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err("manifest.json isn't a valid extension manifest".into());
+    }
     Ok(Pending {
-        id: id.to_string(),
-        name: i.as_ref().map(|i| i.name.clone()).filter(|n| !n.starts_with('.')).unwrap_or_else(|| id.to_string()),
+        name: i.as_ref().map(|i| i.name.clone()).filter(|n| !n.starts_with('.')).unwrap_or_else(|| id.clone()),
+        id,
         version: i.map(|i| i.version).unwrap_or_default(),
         can: describe(&m),
         tmp,
     })
+}
+
+/// Folder name for an extension you added yourself: "local-" + its name (adding the same
+/// extension again replaces it, so an updated copy just goes over the old one).
+fn local_id(tmp: &std::path::Path) -> String {
+    let name = info(tmp).map(|i| i.name).unwrap_or_default();
+    let slug: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug: String = slug.chars().take(40).collect();
+    format!("local-{}", if slug.is_empty() { "extension".into() } else { slug })
+}
+
+fn tmp_tag() -> String {
+    format!("local{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
+}
+
+/// A .crx or .zip file (from your computer): unpack it and ask.
+pub fn install_package(data: &[u8]) -> Result<Pending, String> {
+    let zip_bytes = if data.starts_with(b"Cr24") { crx_zip(data)? } else { data };
+    let tmp = unpack(zip_bytes, &tmp_tag())?;
+    let id = local_id(&tmp);
+    pending(tmp, id)
+}
+
+/// An unpacked extension folder (the one with manifest.json in it): copy it in and ask.
+pub fn install_folder(dir: &std::path::Path) -> Result<Pending, String> {
+    if !dir.join("manifest.json").exists() {
+        return Err("That folder has no manifest.json. Pick the folder that has manifest.json directly inside it.".into());
+    }
+    if dir.starts_with(ext_dir()) {
+        return Err("That extension is already in Goat's extensions folder".into());
+    }
+    let tmp = ext_dir().join(format!(".{}.tmp", tmp_tag()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    copy_dir(dir, &tmp, 0).map_err(|e| {
+        let _ = std::fs::remove_dir_all(&tmp);
+        format!("Couldn't copy the folder: {e}")
+    })?;
+    let id = local_id(&tmp);
+    pending(tmp, id)
+}
+
+/// Copy an extension folder, leaving out what WebView2 refuses (_metadata) and development
+/// clutter (.git, node_modules).
+fn copy_dir(from: &std::path::Path, to: &std::path::Path, depth: usize) -> std::io::Result<()> {
+    if depth > 24 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        if depth == 0 && n == "_metadata" || n == ".git" || n == "node_modules" {
+            continue;
+        }
+        let ft = e.file_type()?;
+        if ft.is_dir() {
+            copy_dir(&e.path(), &to.join(&name), depth + 1)?;
+        } else if ft.is_file() {
+            std::fs::copy(e.path(), to.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+/// Text sent from a page (base64) back to bytes.
+pub fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.split_once(',').map(|(h, d)| if h.contains("base64") { d } else { s }).unwrap_or(s);
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 pub fn remove(folder: &str) -> Result<(), String> {
@@ -397,6 +523,12 @@ fn scan() -> Vec<ExtInfo> {
 mod tests {
     use super::*;
     #[test]
+    fn b64() {
+        assert_eq!(base64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(base64_decode("data:application/zip;base64,aGk=").unwrap(), b"hi");
+    }
+
+    #[test]
     fn store_urls() {
         let (s, id) = parse_store_url("https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh?hl=en").unwrap();
         assert_eq!((s, id.as_str()), (Source::Chrome, "ddkjiahejlhfcafbddmgiahcphecmpfh"));
@@ -439,3 +571,51 @@ mod describe_tests {
     }
 }
 
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn zip_with(prefix: &str) -> Vec<u8> {
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            let o: zip::write::SimpleFileOptions = Default::default();
+            z.start_file(format!("{prefix}manifest.json"), o).unwrap();
+            z.write_all(br#"{"manifest_version":3,"name":"My Test Ext!","version":"1.2","permissions":["tabs"]}"#).unwrap();
+            z.start_file(format!("{prefix}content.js"), o).unwrap();
+            z.write_all(b"1").unwrap();
+            z.finish().unwrap();
+        }
+        buf.into_inner()
+    }
+
+    #[test]
+    fn package_and_folder() {
+        let tmp = std::env::temp_dir().join(format!("goat-ext-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("GOAT_EXT_DIR", &tmp);
+        // Zip with the extension at the top, and one with it inside a folder.
+        for prefix in ["", "my-ext/"] {
+            let p = install_package(&zip_with(prefix)).unwrap();
+            assert_eq!(p.id, "local-my-test-ext");
+            assert_eq!(p.name, "My Test Ext!");
+            assert!(p.tmp.join("manifest.json").exists());
+            discard(&p);
+        }
+        // A folder.
+        let src = std::env::temp_dir().join(format!("goat-ext-src-{}", std::process::id()));
+        std::fs::create_dir_all(src.join("_metadata")).unwrap();
+        std::fs::create_dir_all(src.join(".git")).unwrap();
+        std::fs::write(src.join("manifest.json"), br#"{"manifest_version":2,"name":"Folder Ext","version":"1"}"#).unwrap();
+        let p = install_folder(&src).unwrap();
+        assert!(!p.tmp.join("_metadata").exists() && !p.tmp.join(".git").exists());
+        let name = confirm(&p).unwrap();
+        assert_eq!(name, "Folder Ext");
+        assert!(ext_dir().join("local-folder-ext/manifest.json").exists());
+        // Not an extension.
+        assert!(install_package(b"not a zip").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

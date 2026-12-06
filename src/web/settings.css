@@ -239,3 +239,6 @@ td.rowbtns .x + .x { margin-left: 2px; }
 button.small { padding: 4px 10px; font-size: 12px; }
 
 .chips select.mini { margin-left: 6px; padding: 2px 4px; font-size: 12px; border-radius: 6px; background: var(--bg); color: var(--text); border: 1px solid var(--line); }
+
+.dropzone { margin-top: 12px; padding: 18px; border: 1.5px dashed var(--line); border-radius: 12px; text-align: center; color: var(--muted); font-size: 13px; transition: border-color .15s, background .15s, color .15s; }
+.dropzone.over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--text); }
